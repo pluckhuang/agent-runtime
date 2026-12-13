@@ -1,0 +1,13 @@
+.env
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+.env.*
+!.env.example
+.DS_Store
+.ruff_cache/
+.coverage
+*.egg-info/
+build/
+dist/

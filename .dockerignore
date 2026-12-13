@@ -1,0 +1,13 @@
+.env
+.git
+.pytest_cache
+__pycache__
+*.py[cod]
+.env.*
+.venv
+.DS_Store
+.ruff_cache
+.coverage
+*.egg-info
+build
+dist

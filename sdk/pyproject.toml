@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "production-runtime-sdk"
+version = "0.1.0"
+description = "Python client for durable external tool calls"
+requires-python = ">=3.12"
+dependencies = ["httpx>=0.28,<1", "pydantic>=2,<3"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["production_runtime_sdk*"]
