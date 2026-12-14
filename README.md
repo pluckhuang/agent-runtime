@@ -4,11 +4,11 @@
 
 **要解决的问题**　下单请求超时后，订单可能已经创建。Runtime 记录发送前后的状态，让另一个 Worker 能按原业务单号查证。查不到时保留结果未知，避免盲目重复下单。
 
-[执行与恢复](docs/architecture.md) · [Python SDK 入门](sdk/README.md) · [配置、升级与故障测试](docs/operations.md) · [调度实测](benchmarks/README.md)
+[执行与恢复](docs/architecture.md) · [Python SDK 入门](sdk/README.md) · [运行配置与故障测试](docs/operations.md) · [调度实测](benchmarks/README.md)
 
 ## 本机运行
 
-在项目目录执行以下命令。Compose 项目名为 `agent-runtime`，首次启动使用空数据卷，要求 MySQL 8.4。当前版本只提供新库建表，工具名与版本区分大小写，已有数据库需单独迁移。默认需要本机端口 8000 和 8005。端口已占用时，可在启动前执行 `export API_PORT=18000 ORDER_PORT=18005`。
+在项目目录执行以下命令。Compose 项目名为 `agent-runtime`，首次启动使用空数据卷，要求 MySQL 8.4。启动时自动建表。工具名与版本区分大小写。默认需要本机端口 8000 和 8005。端口已占用时，可在启动前执行 `export API_PORT=18000 ORDER_PORT=18005`。
 
 ~~~bash
 test -f .env || cp .env.example .env
@@ -42,8 +42,10 @@ Worker 空闲时可以挂起一个 HTTP 请求。Runtime 等待期间归还数�
 
 ## 提交和查询
 
+Runtime 和 Python SDK 使用同一套 `/v2` 接口。提交时必须传入工具名、工具版本和参数。工具版本由注册方定义，独立于 HTTP 路径版本。
+
 ~~~bash
-url="http://127.0.0.1:${API_PORT:-8000}/v1/tool-calls"
+url="http://127.0.0.1:${API_PORT:-8000}/v2/tool-calls"
 curl -sS "$url" \
   -H 'Content-Type: application/json' \
   -H 'Idempotency-Key: demo-customer-42' \

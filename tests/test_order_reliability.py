@@ -90,9 +90,9 @@ def _start_order_task(services: OrderTestServices, label: str) -> tuple[str, str
     request_key = f"order-task-{label}-{uuid4()}"
     payload = _order_payload(label)
     response = httpx.post(
-        f"{API_URL}/v1/tool-calls",
+        f"{API_URL}/v2/tool-calls",
         headers={"Idempotency-Key": request_key},
-        json={"tool": "order.create", "arguments": payload},
+        json={"tool": "order.create", "version": "1", "arguments": payload},
         timeout=10,
     )
     response.raise_for_status()
@@ -396,7 +396,7 @@ def test_gateway_rejects_bad_credentials_stale_fences_changed_arguments_and_unkn
     assert claim["operation_id"] == operation_id
     callback(claim, "dispatched").raise_for_status()
 
-    route = f"{GATEWAY_URL}/v1/tools/order.create/execute"
+    route = f"{GATEWAY_URL}/v2/tools/order.create/execute"
     gateway_token = os.getenv("TOOL_GATEWAY_SHARED_TOKEN", "local-gateway-token")
     request_body = {
         "operation_id": claim["operation_id"],
@@ -429,7 +429,7 @@ def test_gateway_rejects_bad_credentials_stale_fences_changed_arguments_and_unkn
     assert stale.status_code == 409
 
     unknown_tool = httpx.post(
-        f"{GATEWAY_URL}/v1/tools/order.delete/execute",
+        f"{GATEWAY_URL}/v2/tools/order.delete/execute",
         headers=worker_headers,
         json=request_body,
         timeout=10,

@@ -62,7 +62,7 @@ async def test_decorator_infers_multifield_schema_and_injects_runtime_context():
     async def fake_runtime(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content or b"{}")
         requests.append((request.url.path, body))
-        if request.url.path == "/v1/workers/register":
+        if request.url.path == "/v2/workers/register":
             return httpx.Response(200, json={"registered": [{"name": "shipping.quote", "version": "1"}]})
         if request.url.path.endswith("/dispatched"):
             return httpx.Response(200, json={"ok": True})
@@ -243,7 +243,7 @@ async def test_missing_dispatch_acknowledgement_never_invokes_handler():
     try:
         await worker._run_claim(_work(phase="execute", tool="shipping.lookup"))
         assert calls == []
-        assert requests == ["/v1/workers/dispatched"]
+        assert requests == ["/v2/workers/dispatched"]
     finally:
         await worker.aclose()
 
@@ -272,4 +272,34 @@ async def test_invalid_timeout_does_not_submit_work(timeout):
 
     async with AsyncRuntimeClient(transport=httpx.MockTransport(unexpected_submit)) as runtime:
         with pytest.raises(ValueError, match="timeout"):
-            await runtime.call(tool="order.create", call_key="test", arguments={}, timeout=timeout)
+            await runtime.call(tool="order.create", version="1", call_key="test", arguments={}, timeout=timeout)
+
+
+@pytest.mark.asyncio
+async def test_worker_claim_uses_long_poll_and_extends_only_its_http_timeout():
+    import asyncio
+
+    stop = asyncio.Event()
+    seen = []
+
+    async def runtime(request):
+        body = json.loads(request.content)
+        seen.append((request.url.path, body.get("wait_seconds"), request.extensions["timeout"]["read"]))
+        if request.url.path == "/v2/workers/claim":
+            stop.set()
+            return httpx.Response(200, json={"work": None})
+        return httpx.Response(200, json={})
+
+    worker = ToolWorker("http://runtime.test", "long-poll", transport=httpx.MockTransport(runtime))
+
+    @worker.tool("measure")
+    async def measure(text: str):
+        return {"size": len(text)}
+
+    try:
+        await asyncio.wait_for(worker.run(stop_event=stop), timeout=2)
+    finally:
+        await worker.aclose()
+    assert seen == [("/v2/workers/register", None, 10), ("/v2/workers/claim", 15, 25)]
+    with pytest.raises(ValueError, match="long_poll_seconds"):
+        ToolWorker("http://runtime.test", "invalid", long_poll_seconds=0)

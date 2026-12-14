@@ -29,7 +29,7 @@ from app.remote_workers import WorkerIdentity, WorkerResult
 from app.scheduling import Waiters
 from app.tool_registry import TOOL_REGISTRY
 
-router = APIRouter(prefix="/v1/workers", tags=["tool workers"])
+router = APIRouter(prefix="/v2/workers", tags=["tool workers"])
 
 NAME_PATTERN = re.compile(r"^[a-zA-Z][a-zA-Z0-9_.-]{0,127}$")
 VERSION_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.+-]{0,63}$")
@@ -79,8 +79,8 @@ class ClaimWorkerRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     worker_id: str = Field(min_length=1, max_length=255)
-    wait_seconds: int = Field(default=0, ge=0, le=30)
-    tools: list[WorkerCapability] = Field(default_factory=list, max_length=100)
+    wait_seconds: int = Field(default=15, ge=1, le=30)
+    tools: list[WorkerCapability] = Field(min_length=1, max_length=100)
 
 
 def _check_schema(schema: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -205,8 +205,6 @@ def _try_claim(worker_id: str, requested: set[tuple[str, str]], builtin: bool) -
 async def claim_work(request: ClaimWorkerRequest, http: Request, authorization: str | None = Header(None)):
     builtin = _authorize(request.worker_id, authorization)
     requested = {(item.name, item.version) for item in request.tools}
-    if not requested:
-        raise HTTPException(status_code=422, detail="Worker must list the tool versions it can execute")
     for name, version in requested:
         definition = TOOL_REGISTRY.get(name)
         if builtin != bool(definition) or (builtin and version != definition.contract_version):
@@ -256,9 +254,6 @@ async def _wait_for_work(
     requested: set[tuple[str, str]],
     builtin: bool,
 ) -> dict[str, Any] | None:
-    if request.wait_seconds == 0:
-        return await asyncio.to_thread(_try_claim, request.worker_id, requested, builtin)
-
     loop = asyncio.get_running_loop()
     deadline = loop.time() + request.wait_seconds
     event = waiters.subscribe(requested)

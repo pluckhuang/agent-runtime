@@ -49,7 +49,7 @@ def _register(
     base_url: str = API_URL,
 ) -> None:
     response = httpx.post(
-        f"{base_url}/v1/workers/register",
+        f"{base_url}/v2/workers/register",
         headers=_worker_headers(),
         json={
             "worker_id": worker_id,
@@ -85,7 +85,7 @@ def _submit(
 ) -> tuple[str, dict]:
     call_key = call_key or f"async-call-{label}-{uuid4()}"
     response = httpx.post(
-        f"{base_url}/v1/tool-calls",
+        f"{base_url}/v2/tool-calls",
         headers=_headers(call_key=call_key),
         json={"tool": TOOL_NAME, "version": version, "arguments": _arguments(label, currency=currency)},
         timeout=15,
@@ -96,9 +96,9 @@ def _submit(
 
 def _claim(worker_id: str, *, version: str = TOOL_VERSION) -> dict | None:
     response = httpx.post(
-        f"{API_URL}/v1/workers/claim",
+        f"{API_URL}/v2/workers/claim",
         headers=_worker_headers(),
-        json={"worker_id": worker_id, "tools": [{"name": TOOL_NAME, "version": version}]},
+        json={"worker_id": worker_id, "wait_seconds": 1, "tools": [{"name": TOOL_NAME, "version": version}]},
         timeout=15,
     )
     response.raise_for_status()
@@ -117,7 +117,7 @@ def _identity(work: dict) -> dict:
 
 def _post_work(path: str, work: dict, **extra) -> httpx.Response:
     return httpx.post(
-        f"{API_URL}/v1/workers/{path}",
+        f"{API_URL}/v2/workers/{path}",
         headers=_worker_headers(),
         json={**_identity(work), **extra},
         timeout=15,
@@ -153,7 +153,7 @@ def _delete_operation_task(services, operation_id: str) -> None:
 
 
 def _status(operation_id: str, *, base_url: str = API_URL) -> dict:
-    response = httpx.get(f"{base_url}/v1/tool-calls/{operation_id}", timeout=10)
+    response = httpx.get(f"{base_url}/v2/tool-calls/{operation_id}", timeout=10)
     response.raise_for_status()
     return response.json()
 
@@ -408,7 +408,7 @@ def test_call_replay_keeps_the_registered_immutable_tool_version(async_worker_se
     call_key = f"versioned-call-{uuid4()}"
 
     first = httpx.post(
-        f"{API_URL}/v1/tool-calls",
+        f"{API_URL}/v2/tool-calls",
         headers=_headers(call_key=call_key),
         json={"tool": TOOL_NAME, "version": "1", "arguments": arguments},
         timeout=15,
@@ -417,7 +417,7 @@ def test_call_replay_keeps_the_registered_immutable_tool_version(async_worker_se
     operation_id = first.json()["operation_id"]
     try:
         replay = httpx.post(
-            f"{API_URL}/v1/tool-calls",
+            f"{API_URL}/v2/tool-calls",
             headers=_headers(call_key=call_key),
             json={"tool": TOOL_NAME, "version": "1", "arguments": arguments},
             timeout=15,
@@ -426,7 +426,7 @@ def test_call_replay_keeps_the_registered_immutable_tool_version(async_worker_se
         assert replay.json()["operation_id"] == operation_id
 
         changed_version = httpx.post(
-            f"{API_URL}/v1/tool-calls",
+            f"{API_URL}/v2/tool-calls",
             headers=_headers(call_key=call_key),
             json={"tool": TOOL_NAME, "version": "2", "arguments": arguments},
             timeout=15,
@@ -578,7 +578,7 @@ def test_real_order_submit_worker_sigkill_runtime_restart_then_query_only(async_
         _register(worker_id, base_url=runtime_a_url)
         call_key = f"external-agent-call-{label}"
         submitted = httpx.post(
-            f"{runtime_a_url}/v1/tool-calls",
+            f"{runtime_a_url}/v2/tool-calls",
             headers=_headers(call_key=call_key),
             json={"tool": TOOL_NAME, "version": TOOL_VERSION, "arguments": arguments},
             timeout=15,
@@ -603,7 +603,7 @@ def test_real_order_submit_worker_sigkill_runtime_restart_then_query_only(async_
         with services.runtime_factory.begin() as session:
             operation = session.get(Operation, operation_id)
             assert operation is not None
-            assert operation.status in {"DISPATCHED", "RUNNING"}
+            assert operation.status == "DISPATCHED"
             operation.lease_until = utcnow() - timedelta(seconds=2)
         _terminate(runtime_a, kill=True)
         runtime_b, runtime_b_url = _start_fresh_runtime_api()
@@ -612,7 +612,7 @@ def test_real_order_submit_worker_sigkill_runtime_restart_then_query_only(async_
         deadline = time.monotonic() + 40
         final_state = None
         while time.monotonic() < deadline:
-            final_state = httpx.get(f"{runtime_b_url}/v1/tool-calls/{operation_id}", timeout=5).json()
+            final_state = httpx.get(f"{runtime_b_url}/v2/tool-calls/{operation_id}", timeout=5).json()
             if final_state["status"] in {"SUCCEEDED", "FAILED"}:
                 break
             time.sleep(0.05)

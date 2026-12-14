@@ -1,6 +1,6 @@
 # Agent Runtime Python SDK
 
-一个包提供两个入口。Agent 用 `AsyncRuntimeClient` 提交和查询。业务进程用 `ToolWorker` 领取任务、执行函数并回报结果。两者都只需访问 Runtime HTTP 服务。
+一个包提供两个入口。Agent 用 `AsyncRuntimeClient` 提交和查询。业务进程用 `ToolWorker` 领取任务、执行函数并回报结果。两者都使用 Runtime 的 `/v2` HTTP 接口。
 
 在仓库根目录用 Python 3.12 或以上版本执行 `python -m pip install ./sdk`。先按[项目首页](../README.md)启动本地服务。以下两个程序分别在独立终端运行。
 
@@ -41,7 +41,7 @@ async def main():
 asyncio.run(main())
 ~~~
 
-`run()` 自动注册工具，之后循环领取，一次处理一个任务。注册相同工具名和版本时，输入、输出结构须与原定义一致。修改结构请升级版本，并为旧调用保留对应的处理函数。
+`run()` 自动注册工具，之后循环领取，一次处理一个任务。注册相同工具名和版本时，输入、输出结构须与原定义一致。修改结构时使用独立的工具版本。调用方必须显式指定工具版本。
 
 ## 2. 调用工具
 
@@ -85,4 +85,4 @@ asyncio.run(main())
 - 用 `ToolContext` 接收 `operation_id`、`attempt_id` 和 `idempotency_key`。同一次操作可以有多个尝试。下游去重应使用稳定键。
 - `ToolResult.succeeded` 和 `failed` 表示已确认的结果。下游已受理时返回 `pending`，结果不明确时返回 `unknown`。`@函数名.query` 通过原参数和可选的 `query_context` 查证。即使第一次回报完全丢失，也要能从原参数找到业务记录。
 - SDK 负责发送前确认、心跳和回报。默认心跳间隔 5 秒。耗时的同步 I/O 要移出事件循环，避免阻塞续租。示例见[默认工具](../examples/builtin_worker.py)、[异步订单](../examples/order_worker.py)和[文案回执](../examples/llm_worker.py)。
-- `long_poll_seconds` 支持整数 0 到 30。SDK 默认 0，便于兼容已有调用方。示例使用 15 秒，领取请求的超时时间会额外增加 15 秒。反向代理的读取超时也需要覆盖等待时间。
+- `long_poll_seconds` 支持整数 1 到 30，默认 15 秒。SDK 将等待时间加到领取请求的超时时间上。反向代理的读取超时也需要覆盖等待时间。

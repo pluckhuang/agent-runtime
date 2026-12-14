@@ -50,7 +50,6 @@ def build_worker() -> tuple[ToolWorker, httpx.AsyncClient]:
         os.getenv("RUNTIME_WORKER_ID", "order-worker-1"),
         api_key=os.getenv("RUNTIME_WORKER_TOKEN"),
         long_poll_seconds=int(os.getenv("RUNTIME_LONG_POLL_SECONDS", "15")),
-        poll_interval=float(os.getenv("RUNTIME_WORKER_POLL_SECONDS", "0.25")),
         heartbeat_interval=float(os.getenv("RUNTIME_WORKER_HEARTBEAT_SECONDS", "5")),
     )
     order_api = httpx.AsyncClient(

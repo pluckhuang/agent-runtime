@@ -76,9 +76,9 @@ def _submit_call(payload: dict, call_key: str | None = None) -> httpx.Response:
 
 def _submit_tool_call(tool_name: str, arguments: dict, call_key: str | None = None) -> httpx.Response:
     return httpx.post(
-        f"{API_URL}/v1/tool-calls",
+        f"{API_URL}/v2/tool-calls",
         headers={"Idempotency-Key": call_key or f"external-call-{uuid4()}", "X-Tenant-Id": "default"},
-        json={"tool": tool_name, "arguments": arguments},
+        json={"tool": tool_name, "version": "1", "arguments": arguments},
         timeout=15,
     )
 
@@ -198,7 +198,7 @@ def test_external_api_is_idempotent_and_persists_runtime_records(external_tool_s
         assert operation.arguments_json == payload
         assert len(outbox) == 1
         assert session.scalar(select(func.count()).select_from(Operation).where(Operation.task_id == task_id)) == 1
-    status = httpx.get(f"{API_URL}/v1/tool-calls/{operation_id}", timeout=10)
+    status = httpx.get(f"{API_URL}/v2/tool-calls/{operation_id}", timeout=10)
     assert status.status_code == 200, status.text
     assert status.json()["operation_id"] == operation_id
 
@@ -218,6 +218,7 @@ def test_sdk_call_waits_for_durable_order_result(external_tool_services, request
         async with AsyncRuntimeClient(base_url=API_URL) as client:
             return await client.call(
                 tool="order.create",
+                version="1",
                 call_key=call_key,
                 arguments=payload,
                 timeout=45,
@@ -275,7 +276,7 @@ def test_sdk_timeout_on_unknown_preserves_call_id_and_can_resume(external_tool_s
         async with AsyncRuntimeClient(base_url=API_URL, poll_interval=0.01) as client:
             with pytest.raises(RuntimeWaitTimeout) as timeout_error:
                 await client.wait(operation_id, timeout=0.08)
-            replay = await client.submit(tool="order.create", call_key=call_key, arguments=payload)
+            replay = await client.submit(tool="order.create", version="1", call_key=call_key, arguments=payload)
             return timeout_error.value, replay
 
     timeout_error, replay = asyncio.run(wait_and_resubmit())

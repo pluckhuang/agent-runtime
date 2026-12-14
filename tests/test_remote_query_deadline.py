@@ -74,7 +74,7 @@ def test_concurrent_replays_share_one_query_deadline(deadline_services, monkeypa
 
     def submit(_):
         response = httpx.post(
-            f"{API_URL}/v1/tool-calls",
+            f"{API_URL}/v2/tool-calls",
             headers=_headers(call_key=call_key),
             json={"tool": TOOL_NAME, "version": TOOL_VERSION, "arguments": args},
             timeout=15,
@@ -104,7 +104,7 @@ def test_submission_pins_query_deadline_across_replay(deadline_services, monkeyp
     label = f"deadline-replay-{uuid4().hex}"
     args = _arguments(label)
     first = httpx.post(
-        f"{API_URL}/v1/tool-calls",
+        f"{API_URL}/v2/tool-calls",
         headers=_headers(call_key=call_key),
         json={"tool": TOOL_NAME, "version": TOOL_VERSION, "arguments": args},
         timeout=15,
@@ -118,7 +118,7 @@ def test_submission_pins_query_deadline_across_replay(deadline_services, monkeyp
     assert initial["query_window_checked_at"]
 
     replay = httpx.post(
-        f"{API_URL}/v1/tool-calls",
+        f"{API_URL}/v2/tool-calls",
         headers=_headers(call_key=call_key),
         json={"tool": TOOL_NAME, "version": TOOL_VERSION, "arguments": args},
         timeout=15,
@@ -161,14 +161,7 @@ def test_expired_window_persists_unknown_once_and_stops_worker_claims(deadline_s
             assert policy is not None and policy.stopped_at is not None
             stopped_at = policy.stopped_at
 
-        claim = httpx.post(
-            f"{API_URL}/v1/workers/claim",
-            headers=_worker_headers(),
-            json={"worker_id": worker_id, "tools": [{"name": TOOL_NAME, "version": TOOL_VERSION}]},
-            timeout=15,
-        )
-        assert claim.status_code == 200, claim.text
-        assert claim.json()["work"] is None
+        assert _claim(worker_id) is None
 
         status = _status(operation_id)
         assert status["status"] == "UNKNOWN"
@@ -199,12 +192,7 @@ def test_query_due_and_worker_capabilities_are_filtered_before_candidate_limit(d
     submitted_second_id, _ = _submit(f"deadline-due-{uuid4().hex}")
     ids = [submitted_first_id, submitted_second_id]
     try:
-        first_execute = httpx.post(
-            f"{API_URL}/v1/workers/claim",
-            headers=_worker_headers(),
-            json={"worker_id": worker_id, "tools": [{"name": TOOL_NAME, "version": TOOL_VERSION}]},
-            timeout=15,
-        ).json()["work"]
+        first_execute = _claim(worker_id)
         assert first_execute is not None
         # MySQL DATETIME precision is one second here, so two submissions may
         # have equal created_at values. Use the operation actually claimed as
@@ -217,12 +205,7 @@ def test_query_due_and_worker_capabilities_are_filtered_before_candidate_limit(d
             "result", first_execute, state="PENDING", query_context={"ref": "first"}, next_poll_seconds=30
         ).status_code == 200
 
-        second_execute = httpx.post(
-            f"{API_URL}/v1/workers/claim",
-            headers=_worker_headers(),
-            json={"worker_id": worker_id, "tools": [{"name": TOOL_NAME, "version": TOOL_VERSION}]},
-            timeout=15,
-        ).json()["work"]
+        second_execute = _claim(worker_id)
         assert second_execute is not None and second_execute["operation_id"] == second_id
         _dispatch(second_execute)
         assert _post_work(
@@ -247,7 +230,7 @@ def test_query_due_and_worker_capabilities_are_filtered_before_candidate_limit(d
         # An empty allow-list is rejected; asking for another version cannot
         # claim the registered tool's operation.
         empty = httpx.post(
-            f"{API_URL}/v1/workers/claim",
+            f"{API_URL}/v2/workers/claim",
             headers=_worker_headers(),
             json={"worker_id": worker_id, "tools": []},
             timeout=15,
@@ -267,14 +250,7 @@ def test_query_result_is_fenced_when_window_expires_with_worker_in_flight(deadli
     _register(worker_id)
     operation_id, _ = _submit(f"deadline-fence-{uuid4().hex}")
     try:
-        execute_response = httpx.post(
-            f"{API_URL}/v1/workers/claim",
-            headers=_worker_headers(),
-            json={"worker_id": worker_id, "tools": [{"name": TOOL_NAME, "version": TOOL_VERSION}]},
-            timeout=15,
-        )
-        assert execute_response.status_code == 200, execute_response.text
-        execute = execute_response.json()["work"]
+        execute = _claim(worker_id)
         assert execute is not None and execute["operation_id"] == operation_id
         _dispatch(execute)
         accepted = _post_work(
@@ -291,14 +267,7 @@ def test_query_result_is_fenced_when_window_expires_with_worker_in_flight(deadli
             assert operation is not None
             operation.reconcile_after = func.timestampadd(text("SECOND"), -1, func.utc_timestamp())
 
-        query_response = httpx.post(
-            f"{API_URL}/v1/workers/claim",
-            headers=_worker_headers(),
-            json={"worker_id": worker_id, "tools": [{"name": TOOL_NAME, "version": TOOL_VERSION}]},
-            timeout=15,
-        )
-        assert query_response.status_code == 200, query_response.text
-        query = query_response.json()["work"]
+        query = _claim(worker_id)
         assert query is not None and query["operation_id"] == operation_id
         assert query["phase"] == "query"
         _dispatch(query)
@@ -327,14 +296,7 @@ def test_query_result_is_fenced_when_window_expires_with_worker_in_flight(deadli
         assert late_result.status_code == 409, late_result.text
         assert _status(operation_id)["status"] == "UNKNOWN"
 
-        retry = httpx.post(
-            f"{API_URL}/v1/workers/claim",
-            headers=_worker_headers(),
-            json={"worker_id": worker_id, "tools": [{"name": TOOL_NAME, "version": TOOL_VERSION}]},
-            timeout=15,
-        )
-        assert retry.status_code == 200, retry.text
-        assert retry.json()["work"] is None
+        assert _claim(worker_id) is None
         assert _operation(services, operation_id).dispatched_attempt_count == 1
     finally:
         _delete_operation_task(services, operation_id)

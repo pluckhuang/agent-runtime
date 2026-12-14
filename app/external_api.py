@@ -18,7 +18,7 @@ from app.models import Operation, RuntimeOperationPolicy, Task
 from app.runtime import IdempotencyConflict
 from app.tool_registry import InvalidToolArguments, UnknownToolError
 
-router = APIRouter(prefix="/v1/tool-calls", tags=["external tool calls"])
+router = APIRouter(prefix="/v2/tool-calls", tags=["external tool calls"])
 MAX_TRANSACTION_ATTEMPTS = 5
 
 
@@ -49,7 +49,7 @@ def _submit_with_transaction_retry(
     *,
     idempotency_key: str,
     tool_name: str,
-    contract_version: str | None = None,
+    contract_version: str,
     arguments: dict[str, Any],
 ) -> dict[str, Any]:
     """Retry only transactions MySQL explicitly reports as rolled back.
@@ -90,7 +90,7 @@ class ToolCallRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     tool: str = Field(min_length=1, max_length=128)
-    version: str | None = Field(default=None, min_length=1, max_length=64)
+    version: str = Field(min_length=1, max_length=64)
     arguments: dict[str, Any]
 
 

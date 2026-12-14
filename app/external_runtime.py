@@ -10,12 +10,13 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.db import server_now
-from app.models import Operation, RuntimeOperationPolicy, RuntimeToolContract, Task
+from app.models import Operation, RuntimeOperationPolicy, Task
 from app.query_window import create_query_window, lock_policy
 from app.remote_tools import lookup_tool_contract, validate_tool_input
 from app.runtime import IdempotencyConflict, create_operation, lock_call
 from app.tool_registry import (
-    get_tool_definition,
+    TOOL_REGISTRY,
+    UnknownToolError,
     validate_tool_arguments,
 )
 
@@ -49,7 +50,7 @@ def create_external_tool_call(
     *,
     idempotency_key: str,
     tool_name: str,
-    contract_version: str | None = None,
+    contract_version: str,
     arguments: dict[str, Any],
     tenant_id: str = "default",
 ) -> dict[str, Any]:
@@ -59,57 +60,27 @@ def create_external_tool_call(
     client. Task, Operation, and Outbox are then committed atomically.
     """
     request_key = _request_key(idempotency_key)
-    previous_task = session.scalar(
-        select(Task).where(Task.tenant_id == tenant_id, Task.request_key == request_key)
+    # Resolve only the requested contract. A replay cannot change tool or version.
+    previous_manifest = session.scalar(
+        select(Task.manifest_json).where(Task.tenant_id == tenant_id, Task.request_key == request_key)
     )
-    pinned_version = None
-    pinned_mode = None
-    if previous_task is not None:
-        previous_tools = (previous_task.manifest_json or {}).get("tools") or []
-        if len(previous_tools) != 1 or not isinstance(previous_tools[0], dict):
-            raise IdempotencyConflict("existing idempotency key has an invalid tool manifest")
-        previous_tool = previous_tools[0].get("tool_id")
-        if previous_tool != tool_name:
-            raise IdempotencyConflict("Idempotency-Key was already used for a different tool")
-        pinned_version = previous_tools[0].get("version")
-        if contract_version is not None and contract_version != pinned_version:
-            raise IdempotencyConflict("Idempotency-Key was already bound to a different tool version")
-        pinned_mode = (previous_task.manifest_json or {}).get("execution_mode")
+    worker_owned = tool_name not in TOOL_REGISTRY
+    manifest = _manifest(tool_name, contract_version, worker_owned=worker_owned)
+    if previous_manifest is not None and previous_manifest != manifest:
+        raise IdempotencyConflict("Idempotency-Key was already bound to a different tool or version")
 
-    requested_version = contract_version or pinned_version
-    if requested_version is None:
-        registered_versions = session.scalars(
-            select(RuntimeToolContract.contract_version).where(
-                RuntimeToolContract.tenant_id == tenant_id,
-                RuntimeToolContract.tool_name == tool_name,
-            )
-        ).all()
-        if len(registered_versions) > 1:
-            raise ValueError("tool version is required when more than one immutable version is registered")
-        if registered_versions:
-            requested_version = registered_versions[0]
-    contract = None
-    if pinned_mode == "external_worker_tool" or pinned_mode is None:
+    if worker_owned:
         contract = lookup_tool_contract(
-            session,
-            tenant_id=tenant_id,
-            tool_name=tool_name,
-            version=requested_version,
+            session, tenant_id=tenant_id, tool_name=tool_name, version=contract_version
         )
-
-    if contract is not None:
+        if contract is None:
+            raise UnknownToolError(f"Tool is not registered: {tool_name}@{contract_version}")
         normalized_arguments = validate_tool_input(contract, arguments)
-        selected_version = contract.contract_version
-        worker_owned = True
     else:
-        definition = get_tool_definition(tool_name)
-        if requested_version is not None and requested_version != definition.contract_version:
+        if contract_version != TOOL_REGISTRY[tool_name].contract_version:
             raise ValueError("requested built-in tool contract version does not match")
         normalized_arguments = validate_tool_arguments(tool_name, arguments)
-        selected_version = definition.contract_version
-        worker_owned = False
 
-    manifest = _manifest(tool_name, selected_version, worker_owned=worker_owned)
     task_input = {
         "idempotency_key_sha256": hashlib.sha256(idempotency_key.encode("utf-8")).hexdigest(),
         "tool": tool_name,

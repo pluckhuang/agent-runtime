@@ -2,19 +2,19 @@
 
 从[项目首页](../README.md)启动服务。以下命令均在仓库根目录执行。
 
-## 配置和升级
+## 服务配置
 
 | 配置 | 默认值和用途 |
 | --- | --- |
 | `API_HOST`、`API_PORT`、`ORDER_PORT` | 监听 127.0.0.1，Runtime 8000，订单服务 8005 |
-| `RUNTIME_LONG_POLL_SECONDS` | 三类 Compose Worker 的领取等待时间，默认 15 秒，范围 0 到 30 秒 |
+| `RUNTIME_LONG_POLL_SECONDS` | 三类 Compose Worker 的领取等待时间，默认 15 秒，范围 1 到 30 秒 |
 | `RUNTIME_QUERY_WINDOW_SECONDS` | 新业务调用自动查询期限，默认 86400 秒，范围 1 到 604800 秒 |
 | `RUNTIME_BUILTIN_TOKEN`、`RUNTIME_WORKER_TOKEN` | 分别用于默认工具和业务工具。请使用不同的值 |
 | `TOOL_GATEWAY_SHARED_TOKEN`、`ORDER_API_TOKEN` | 分别用于工具网关和示例订单服务 |
 
-从旧版升级时，先通过 `docker compose ls` 确认原项目名，备份两个数据库，检查未完成的调用。保留原来的 `.env` 和卷。旧环境若用了自定义项目名，请执行 `export COMPOSE_PROJECT_NAME=原项目名` 后再操作。项目名变化会创建另一套卷。当前版本支持新库建表，无法自动迁移旧列和索引。
+默认工具、异步订单和文案示例分别由 `examples.builtin_worker`、`examples.order_worker` 和 `examples.llm_worker` 启动。三者均使用 Python SDK。Runtime、工具网关和 SDK 应使用同一份项目构建。
 
-从 `3ea4b3b` 升级时表结构不变。先停旧的领取进程，确认没有在途业务，再执行 `docker compose up --build -d --wait`。默认工具现在由 `examples.builtin_worker` 启动，订单由 `examples.order_worker` 启动，两者均走 SDK。Redis 的旧列表无需回放。运行中的调用以 MySQL 记录为准。HTTP 路径仍为 `/v1`，工具版本保持独立。
+使用 `docker compose ls` 确认项目名。若启动时指定了项目名，请在后续命令中使用相同的 `-p` 参数，以便连接对应的容器和数据卷。
 
 ## 运行检查
 
@@ -47,7 +47,7 @@ docker compose logs mock-llm
 
 - 工具 `script.generate@1` 校验请求中的模型和提示词版本，按预估输入和最大输出检查单次预算。Worker 在请求前将操作 ID 写入业务侧 SQLite，收到成功结果后先保存回执，再回报 Runtime。按操作 ID 可以查到尝试次数及结果中的用量与费用。
 - 仅当 HTTP 429 的完整正文明确声明 `{"accepted":false,"charged":false}` 时才允许有限重试，最多追加两次。普通 429、超时或响应无法解析都进入 UNKNOWN。查询只读回执，缺失时继续等待核对，不会再次付费调用。模型返回之后、回执落库之前崩溃仍可能丢失结果。
-- 接入其他兼容服务时由业务 Worker 设置 `LLM_BASE_URL`、`LLM_MODEL`、`LLM_API_KEY`、`LLM_INPUT_MICROS`、`LLM_OUTPUT_MICROS` 和 `LLM_LEDGER`。请求路径为 `chat/completions`。先校验供应商的计费单位、分词和拒绝契约。字节估算不能保证真实账单上限。当前示例仅支持本机共享卷，跨主机部署需要共享回执库，预算也未覆盖多任务总支出。
+- 接入其他模型服务时由业务 Worker 设置 `LLM_BASE_URL`、`LLM_MODEL`、`LLM_API_KEY`、`LLM_INPUT_MICROS`、`LLM_OUTPUT_MICROS` 和 `LLM_LEDGER`。请求路径为 `chat/completions`。先校验供应商的计费单位、分词和拒绝契约。字节估算不能保证真实账单上限。当前示例仅支持本机共享卷，跨主机部署需要共享回执库，预算也未覆盖多任务总支出。
 - 关闭演示服务用 `docker compose --profile llm down`，保留回执卷。
 
 ## 回归测试

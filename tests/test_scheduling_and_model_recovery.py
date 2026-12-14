@@ -128,7 +128,7 @@ async def test_long_poll_timeout_and_worker_scope(monkeypatch):
         headers={"Authorization": "Bearer test"},
     ) as client:
         payload = {"worker_id": "test", "tools": [{"name": "example", "version": "1"}], "wait_seconds": 3}
-        future = asyncio.create_task(client.post("/v1/workers/claim", json=payload))
+        future = asyncio.create_task(client.post("/v2/workers/claim", json=payload))
         async with asyncio.timeout(1):
             while not calls:
                 await asyncio.sleep(0.01)
@@ -141,9 +141,9 @@ async def test_long_poll_timeout_and_worker_scope(monkeypatch):
         assert "runtime_execute_claims_total 1" in metrics
         assert "runtime_waiting_workers 0" in metrics
         payload["tools"][0]["name"] = "order.create"
-        assert (await client.post("/v1/workers/claim", json=payload)).status_code == 403
+        assert (await client.post("/v2/workers/claim", json=payload)).status_code == 403
         payload["worker_id"] = "builtin:test"
-        assert (await client.post("/v1/workers/claim", json=payload)).status_code == 401
+        assert (await client.post("/v2/workers/claim", json=payload)).status_code == 401
 
 
 @pytest.mark.order_integration
@@ -159,10 +159,11 @@ async def test_sdk_gateway_durable_absence_then_recover_committed_order(integrat
     tool = worker._tools[("order.create", "1")]
     async with httpx.AsyncClient(base_url="http://test-api:8000") as client:
         response = await client.post(
-            "/v1/tool-calls",
+            "/v2/tool-calls",
             headers={"Idempotency-Key": label},
             json={
                 "tool": "order.create",
+                "version": "1",
                 "arguments": {
                     "customer_id": label,
                     "currency": "USD",
@@ -176,7 +177,7 @@ async def test_sdk_gateway_durable_absence_then_recover_committed_order(integrat
 
             async def claim(phase):
                 body = await worker._post(
-                    "/v1/workers/claim",
+                    "/v2/workers/claim",
                     {
                         "worker_id": worker.worker_id,
                         "tools": [{"name": "order.create", "version": "1"}],
@@ -202,7 +203,7 @@ async def test_sdk_gateway_durable_absence_then_recover_committed_order(integrat
             tool.execute_handler = dropped_after_send
             await worker._run_claim(await claim("execute"))
             await worker._run_claim(await claim("query"))
-            state = (await client.get("/v1/tool-calls/" + operation["operation_id"])).json()
+            state = (await client.get("/v2/tool-calls/" + operation["operation_id"])).json()
             assert state["status"] == "SUCCEEDED"
             assert state["dispatched_attempt_count"] == 2
             assert state["reconcile_attempt_count"] == 2
@@ -280,15 +281,15 @@ async def test_model_restart_queries_only(integration_services, tmp_path, lost_b
             async with worker:
                 if phase == "execute":
                     response = await client.post(
-                        "/v1/tool-calls",
+                        "/v2/tool-calls",
                         headers={"Idempotency-Key": tool_name},
-                        json={"tool": tool_name, "arguments": script().model_dump()},
+                        json={"tool": tool_name, "version": "1", "arguments": script().model_dump()},
                     )
                     response.raise_for_status()
                     operation.update(response.json())
                 work = (
                     await worker._post(
-                        "/v1/workers/claim",
+                        "/v2/workers/claim",
                         {
                             "worker_id": worker.worker_id,
                             "tools": [{"name": tool_name, "version": "1"}],
@@ -300,7 +301,7 @@ async def test_model_restart_queries_only(integration_services, tmp_path, lost_b
                     post = worker._post
 
                     async def drop_result(route, payload):
-                        if route == "/v1/workers/result":
+                        if route == "/v2/workers/result":
                             raise httpx.ConnectError("lost worker result")
                         return await post(route, payload)
 
@@ -321,7 +322,7 @@ async def test_model_restart_queries_only(integration_services, tmp_path, lost_b
             with SessionLocal.begin() as session:
                 recover_expired_work(session)
             await run_attempt("query")
-            final = (await client.get("/v1/tool-calls/" + operation["operation_id"])).json()
+            final = (await client.get("/v2/tool-calls/" + operation["operation_id"])).json()
             assert final["status"] == ("UNKNOWN" if lost_before_save else "SUCCEEDED")
             assert final["dispatched_attempt_count"] == 1
             assert final["reconcile_attempt_count"] == 1
@@ -332,3 +333,29 @@ async def test_model_restart_queries_only(integration_services, tmp_path, lost_b
             if operation:
                 with SessionLocal.begin() as session:
                     session.execute(delete(Task).where(Task.task_id == operation["task_id"]))
+
+
+def test_runtime_exposes_only_versioned_tool_calls_and_long_polling():
+    from app.tool_gateway import app as gateway
+    from app.worker_api import ClaimWorkerRequest
+
+    assert set(app.openapi()["paths"]) == {
+        "/health",
+        "/metrics",
+        "/v2/tool-calls",
+        "/v2/tool-calls/{operation_id}",
+        "/v2/workers/register",
+        "/v2/workers/claim",
+        "/v2/workers/dispatched",
+        "/v2/workers/heartbeat",
+        "/v2/workers/result",
+    }
+    assert set(gateway.openapi()["paths"]) == {
+        "/health",
+        "/v2/tools/{tool_name}/execute",
+        "/v2/tools/{tool_name}/reconcile",
+    }
+    schema = app.openapi()["components"]["schemas"]
+    assert "version" in schema["ToolCallRequest"]["required"]
+    options = ClaimWorkerRequest.model_json_schema()["properties"]["wait_seconds"]
+    assert (options["minimum"], options["default"], options["maximum"]) == (1, 15, 30)

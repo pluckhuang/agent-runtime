@@ -16,9 +16,11 @@ from app.api import app
 from app.db import engine
 
 workers = int(os.getenv("CLIENTS", "100"))
-wait = int(os.getenv("WAIT", "0"))
-duration = int(os.getenv("SECONDS_IDLE", "12"))
+wait = int(os.getenv("RUNTIME_LONG_POLL_SECONDS", "15"))
+duration = int(os.getenv("SECONDS_IDLE", "20"))
 jobs = int(os.getenv("JOBS", "30"))
+if not 1 <= wait <= 30 or min(workers, duration, jobs) < 1:
+    raise ValueError("Use a 1–30 second claim wait and positive CLIENTS, SECONDS_IDLE and JOBS")
 counts = Counter()
 
 
@@ -52,7 +54,7 @@ async def run():
             return response.json()
 
         await post(
-            "/v1/workers/register",
+            "/v2/workers/register",
             {
                 "worker_id": label,
                 "tools": [{**tool, "input_schema": {"type": "object"}}],
@@ -61,29 +63,25 @@ async def run():
 
         async def poll(index):
             identity = {"worker_id": f"{label}-{index}"}
-            request = {**identity, "tools": [tool]}
-            if wait:
-                request["wait_seconds"] = wait
+            request = {**identity, "tools": [tool], "wait_seconds": wait}
             while True:
                 counts["requests"] += 1
-                item = (await post("/v1/workers/claim", request))["work"]
+                item = (await post("/v2/workers/claim", request))["work"]
                 if not item:
-                    if not wait:
-                        await asyncio.sleep(0.25)
                     continue
                 slot = item["arguments"]["slot"]
                 latency = time.monotonic() - started[slot]
                 for key in ("operation_id", "attempt_id", "operation_fencing_token", "task_fencing_token"):
                     identity[key] = item[key]
-                await post("/v1/workers/dispatched", identity)
-                await post("/v1/workers/result", {**identity, "state": "SUCCEEDED", "result": {}})
+                await post("/v2/workers/dispatched", identity)
+                await post("/v2/workers/result", {**identity, "state": "SUCCEEDED", "result": {}})
                 latencies.append(latency)
 
         async def submit(slot):
             started[slot] = time.monotonic()
             await post(
-                "/v1/tool-calls",
-                {"tool": label, "arguments": {"slot": slot}},
+                "/v2/tool-calls",
+                {"tool": label, "version": "1", "arguments": {"slot": slot}},
                 headers={"Idempotency-Key": f"{label}-{slot}"},
             )
 

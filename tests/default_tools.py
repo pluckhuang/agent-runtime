@@ -16,7 +16,7 @@ API_URL = os.getenv("ORDER_RUNTIME_API_URL", "http://test-api:8000")
 
 def post_worker(route, body):
     return httpx.post(
-        f"{API_URL}/v1/workers/{route}",
+        f"{API_URL}/v2/workers/{route}",
         headers={"Authorization": f"Bearer {os.environ['RUNTIME_BUILTIN_TOKEN']}"},
         json=body,
         timeout=10,
@@ -28,6 +28,7 @@ def claim_tool(tool, name="test"):
         "claim",
         {
             "worker_id": f"builtin:{name}",
+            "wait_seconds": 1,
             "tools": [{"name": tool, "version": TOOL_REGISTRY[tool].contract_version}],
         },
     )

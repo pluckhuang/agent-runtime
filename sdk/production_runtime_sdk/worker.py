@@ -178,8 +178,6 @@ def _bound_arguments(
 def _serialize(value: Any) -> Any:
     if hasattr(value, "model_dump"):
         return value.model_dump(mode="json")
-    if hasattr(value, "dict"):
-        return value.dict()
     return value
 
 
@@ -200,23 +198,21 @@ class ToolWorker:
         worker_id: str,
         *,
         api_key: str | None = None,
-        poll_interval: float = 0.25,
         heartbeat_interval: float = 5.0,
         request_timeout: float = 10.0,
-        long_poll_seconds: int = 0,
+        long_poll_seconds: int = 15,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         if not worker_id.strip():
             raise ValueError("worker_id cannot be blank")
-        if poll_interval <= 0 or heartbeat_interval <= 0:
-            raise ValueError("poll_interval and heartbeat_interval must be positive")
+        if heartbeat_interval <= 0 or request_timeout <= 0:
+            raise ValueError("heartbeat_interval and request_timeout must be positive")
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-        if type(long_poll_seconds) is not int or not 0 <= long_poll_seconds <= 30:
-            raise ValueError("long_poll_seconds must be an integer between 0 and 30")
+        if type(long_poll_seconds) is not int or not 1 <= long_poll_seconds <= 30:
+            raise ValueError("long_poll_seconds must be an integer between 1 and 30")
         self.long_poll_seconds = long_poll_seconds
         self.request_timeout = request_timeout
         self.worker_id = worker_id
-        self.poll_interval = poll_interval
         self.heartbeat_interval = heartbeat_interval
         self._client = httpx.AsyncClient(
             base_url=base_url.rstrip("/"),
@@ -271,7 +267,7 @@ class ToolWorker:
         if not self._tools:
             raise RuntimeError("register at least one @worker.tool before starting")
         await self._post(
-            "/v1/workers/register",
+            "/v2/workers/register",
             {"worker_id": self.worker_id, "tools": [tool.registration for tool in self._tools.values()]},
         )
 
@@ -280,21 +276,20 @@ class ToolWorker:
         await self.register()
         if stop_event is None:
             stop_event = asyncio.Event()
-        capabilities = [{"name": name, "version": version} for name, version in self._tools]
+        payload = {
+            "worker_id": self.worker_id,
+            "tools": [{"name": name, "version": version} for name, version in self._tools],
+            "wait_seconds": self.long_poll_seconds,
+        }
         while not stop_event.is_set():
             try:
-                payload = {"worker_id": self.worker_id, "tools": capabilities}
-                if self.long_poll_seconds:
-                    payload["wait_seconds"] = self.long_poll_seconds
-                response = await self._post("/v1/workers/claim", payload)
+                response = await self._post("/v2/workers/claim", payload)
                 work = response.get("work")
-                if work is None:
-                    await _wait_or_stop(stop_event, self.poll_interval)
-                    continue
-                await self._run_claim(work)
+                if work is not None:
+                    await self._run_claim(work)
             except (httpx.TransportError, httpx.HTTPStatusError):
                 logger.exception("Runtime worker request failed; retrying claim loop")
-                await _wait_or_stop(stop_event, min(self.poll_interval * 4, 5.0))
+                await _wait_or_stop(stop_event, 1.0)
 
     async def _run_claim(self, work: dict[str, Any]) -> None:
         identity = {
@@ -304,7 +299,7 @@ class ToolWorker:
             "operation_fencing_token": work["operation_fencing_token"],
             "task_fencing_token": work["task_fencing_token"],
         }
-        response = await self._post("/v1/workers/dispatched", identity)
+        response = await self._post("/v2/workers/dispatched", identity)
         if response.get("ok") is not True:
             # An ambiguous acknowledgement grants no permission to send.
             logger.warning("Missing dispatch acknowledgement for %s", work["operation_id"])
@@ -372,7 +367,7 @@ class ToolWorker:
                 "query_context": _serialize(outcome.query_context),
                 "next_poll_seconds": outcome.next_poll_seconds,
             }
-            await self._post("/v1/workers/result", payload)
+            await self._post("/v2/workers/result", payload)
         finally:
             heartbeat.cancel()
             try:
@@ -386,7 +381,7 @@ class ToolWorker:
         while True:
             await asyncio.sleep(self.heartbeat_interval)
             try:
-                await self._post("/v1/workers/heartbeat", identity)
+                await self._post("/v2/workers/heartbeat", identity)
             except httpx.HTTPStatusError:
                 logger.exception("Worker lease was rejected for %s", identity["operation_id"])
                 return
@@ -395,7 +390,7 @@ class ToolWorker:
 
     async def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         timeout = self.request_timeout
-        if path == "/v1/workers/claim":
+        if path == "/v2/workers/claim":
             timeout += self.long_poll_seconds
         response = await self._client.post(path, json=payload, timeout=timeout)
         response.raise_for_status()

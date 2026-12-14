@@ -10,12 +10,13 @@ from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select, text
 
+from app import __version__
 from app.db import SessionLocal
 from app.models import Attempt, Operation, Task
 from app.tool_registry import manifest_allows_tool, validate_tool_arguments
 
 
-app = FastAPI(title="Production Agent Tool Gateway", version="1.0.0")
+app = FastAPI(title="Production Agent Tool Gateway", version=__version__)
 
 
 class GatewayRequest(BaseModel):
@@ -174,7 +175,7 @@ def health():
 
 
 @app.post(
-    "/v1/tools/{tool_name}/execute",
+    "/v2/tools/{tool_name}/execute",
     dependencies=[Depends(_require_worker_token)],
 )
 def execute_tool(tool_name: str, request: GatewayRequest):
@@ -192,7 +193,7 @@ def execute_tool(tool_name: str, request: GatewayRequest):
 
 
 @app.post(
-    "/v1/tools/{tool_name}/reconcile",
+    "/v2/tools/{tool_name}/reconcile",
     dependencies=[Depends(_require_worker_token)],
 )
 def reconcile_tool(tool_name: str, request: GatewayRequest):

@@ -45,7 +45,7 @@ def _recover_operation_leases(session: Session, counts: dict[str, int]) -> None:
         .join(Task, Task.task_id == Operation.task_id)
         .where(
             Task.manifest_json["execution_mode"].as_string().in_(("external_tool", "external_worker_tool")),
-            Operation.status.in_(("CLAIMED", "DISPATCHED", "RUNNING", "RECONCILING")),
+            Operation.status.in_(("CLAIMED", "DISPATCHED", "RECONCILING")),
             Operation.lease_until <= now,
         )
         .order_by(Operation.task_id, Operation.operation_id)
@@ -85,11 +85,11 @@ def _recover_operation_leases(session: Session, counts: dict[str, int]) -> None:
                 event.lease_owner = None
                 event.lease_until = None
             counts["claimed"] += 1
-        elif operation.status in ("DISPATCHED", "RUNNING"):
+        elif operation.status == "DISPATCHED":
             # After the send barrier a crash cannot prove whether the request arrived.
             if operation.current_attempt_id:
                 attempt = session.get(Attempt, operation.current_attempt_id)
-                if attempt is not None and attempt.status in ("DISPATCHED", "RUNNING"):
+                if attempt is not None and attempt.status == "DISPATCHED":
                     attempt.status = "UNKNOWN"
                     attempt.finished_at = now
                     attempt.error_json = {"class": "LEASE_EXPIRED_AFTER_DISPATCH"}
@@ -106,7 +106,7 @@ def _recover_operation_leases(session: Session, counts: dict[str, int]) -> None:
         elif operation.status == "RECONCILING":
             if operation.current_attempt_id:
                 attempt = session.get(Attempt, operation.current_attempt_id)
-                if attempt is not None and attempt.status in ("CLAIMED", "DISPATCHED", "RUNNING"):
+                if attempt is not None and attempt.status in ("CLAIMED", "DISPATCHED"):
                     attempt.status = "UNKNOWN"
                     attempt.finished_at = now
                     attempt.error_json = {"class": "RECONCILIATION_LEASE_EXPIRED"}
@@ -146,7 +146,7 @@ def _expire_query_windows(session: Session, counts: dict[str, int]) -> None:
             continue
         if operation.current_attempt_id:
             attempt = session.get(Attempt, operation.current_attempt_id)
-            if attempt is not None and attempt.status in ("CLAIMED", "DISPATCHED", "RUNNING", "UNKNOWN"):
+            if attempt is not None and attempt.status in ("CLAIMED", "DISPATCHED", "UNKNOWN"):
                 attempt.status = "UNKNOWN"
                 attempt.finished_at = now
                 attempt.error_json = {

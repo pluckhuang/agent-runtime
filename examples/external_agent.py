@@ -20,7 +20,7 @@ async def main() -> None:
     }
     try:
         async with AsyncRuntimeClient(base_url) as runtime:
-            result = await runtime.call(tool="order.create", call_key=call_key,
+            result = await runtime.call(tool="order.create", version="1", call_key=call_key,
                                         arguments=arguments, timeout=60)
         print(json.dumps(result, ensure_ascii=False, indent=2))
     except RuntimeWaitTimeout as error:

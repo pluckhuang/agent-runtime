@@ -19,7 +19,7 @@ async def main():
     attach(worker, definition)
     async with worker:
         result = await worker._post(
-            "/v1/workers/claim",
+            "/v2/workers/claim",
             {"worker_id": worker.worker_id, "tools": [{"name": tool, "version": definition.contract_version}]},
         )
         work = result["work"]
@@ -28,7 +28,7 @@ async def main():
             original_post = worker._post
 
             async def pause_before_report(route, payload):
-                if route == "/v1/workers/result":
+                if route == "/v2/workers/result":
                     assert payload["result"]["status_code"] in (200, 201)
                     Path(marker).write_text(work["attempt_id"])
                     await asyncio.Event().wait()

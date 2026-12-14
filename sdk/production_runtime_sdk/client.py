@@ -65,19 +65,17 @@ class AsyncRuntimeClient:
         tool: str,
         call_key: str,
         arguments: dict[str, Any],
-        version: str | None = None,
+        version: str,
     ) -> dict[str, Any]:
         """Submit or recover the same call using its stable application call_key."""
-        body = {"tool": tool, "arguments": arguments}
-        if version is not None:
-            body["version"] = version
-        response = await self._client.post("/v1/tool-calls", headers={"Idempotency-Key": call_key},
+        body = {"tool": tool, "version": version, "arguments": arguments}
+        response = await self._client.post("/v2/tool-calls", headers={"Idempotency-Key": call_key},
                                            json=body)
         response.raise_for_status()
         return response.json()
 
     async def get(self, operation_id: str) -> dict[str, Any]:
-        response = await self._client.get(f"/v1/tool-calls/{operation_id}")
+        response = await self._client.get(f"/v2/tool-calls/{operation_id}")
         response.raise_for_status()
         return response.json()
 
@@ -117,7 +115,7 @@ class AsyncRuntimeClient:
         call_key: str,
         arguments: dict[str, Any],
         timeout: float = 60.0,
-        version: str | None = None,
+        version: str,
     ) -> Any:
         _validate_timeout(timeout)
         operation = await self.submit(

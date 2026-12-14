@@ -133,7 +133,7 @@ class GatewayAdapter(_HttpxAdapter):
 
     def _route(self, registered_route: str, operation: str) -> str:
         return (
-            f"{self.base_url}/v1/tools/"
+            f"{self.base_url}/v2/tools/"
             f"{quote(registered_route, safe='.')}/{operation}"
         )
 

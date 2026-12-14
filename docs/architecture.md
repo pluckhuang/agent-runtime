@@ -32,10 +32,10 @@ flowchart LR
 1. [领取接口](../app/worker_api.py)先登记等待者，再用短事务按工具和版本领取任务。没有任务时释放连接，挂起协程。相同工具集合的并发长轮询可以共享一次空查询。任何成功领取的任务和令牌只返回给持有者。
 2. 提交事务后，API 通知[后台发布任务](../app/scheduling.py)检查 Outbox，通过 Redis Pub/Sub 广播工具名和版本。每个 API 进程最多唤醒一个匹配请求，多个进程仍可能竞争。MySQL 行锁和租约决定谁能执行。
 3. 每个 API 进程约每秒扫描一次过期租约和查询期限，并为正在等待的工具查找已到期任务。Redis 断线、错过通知时，周期扫描和长轮询超时后的查库都能继续推进。一个进程的定时扫描不随请求数增加，增加 API 副本仍会增加扫描次数。
-4. SDK 的 `long_poll_seconds` 支持 0 到 30 秒，默认 0 保留旧客户端行为。Compose 示例用 15 秒，只有领取接口会相应延长 HTTP 超时。每个 SDK 实例一次执行一个任务。
+4. SDK 的 `long_poll_seconds` 支持 1 到 30 秒，默认等待 15 秒。只有领取接口会相应延长 HTTP 超时。每个 SDK 实例一次执行一个任务。
 5. `GET /metrics` 返回 Prometheus 文本，包含领取次数、空结果、共享空查询、当前长轮询数、执行和查询次数以及 Redis 连接状态。各 API 进程单独计数。
 
-默认工具沿用静态契约和工具网关，保留原来的证据校验与重试上限。专用 Worker ID 以 `builtin:` 开头，使用独立的 `RUNTIME_BUILTIN_TOKEN`。普通 Worker 不能登记或领取默认工具。默认工具和业务工具通过同一套 SDK 领取任务和回报结果。
+默认工具使用静态契约。网关核验身份，Runtime 校验回执并控制重试次数。专用 Worker ID 以 `builtin:` 开头，使用独立的 `RUNTIME_BUILTIN_TOKEN`。普通 Worker 不能登记或领取默认工具。默认工具和业务工具通过同一套 SDK 领取任务和回报结果。
 
 ## 一次调用怎样变化
 
@@ -69,19 +69,19 @@ stateDiagram-v2
 | `call_key` | 调用方为同一业务意图保存的键，通过 `Idempotency-Key` 提交 |
 | `operation_id` | Runtime 的持久化调用编号。重复提交原请求会找回同一编号 |
 | `attempt_id` | 每次领取执行或查询时新建，记录此次尝试和回报 |
-| 两个 fencing token | 任务和操作的递增令牌。旧 Worker 无法用过期身份覆盖新结果 |
+| 两个 fencing token | 任务和操作的递增令牌。失去租约的 Worker 无法覆盖新结果 |
 | 业务单号或下游幂等键 | 下游用于查证或去重的稳定标识。实际保证取决于下游契约 |
 
 ## Worker 协议
 
-所有接口使用 `POST /v1/workers/` 前缀，传入 JSON。示例身份使用 Bearer 令牌。SDK 不需要 MySQL 或 Redis 连接。
+Worker 接口使用 `POST /v2/workers/` 前缀，传入 JSON。示例身份使用 Bearer 令牌。SDK 不需要 MySQL 或 Redis 连接。
 
 | 路径后缀 | 主要动作 |
 | --- | --- |
 | `register` | 固定工具名、版本、输入和可选的输出结构 |
 | `claim` | 传入 Worker ID、工具版本列表和 `wait_seconds`。无任务时返回 `{"work": null}` |
 | `dispatched` | 核验租约和两级令牌。只有明确收到 `ok=true` 才调用处理函数 |
-| `heartbeat` | 续租。旧租约收到 409 后不能继续更新本次尝试 |
+| `heartbeat` | 续租。收到 409 表示当前 Worker 已失去租约 |
 | `result` | 回报 `SUCCEEDED`、`FAILED`、`PENDING` 或 `UNKNOWN`。其中 `PENDING` 表示业务已受理，Runtime 进入 `AWAITING_RESULT` |
 
 [调度与领取](../app/remote_workers.py)共用候选任务筛选条件。领取先锁任务，再锁操作，复核状态、版本、可执行时间和查询期限。数据库事务在调用外部服务前结束。默认工具额外由[网关](../app/tool_gateway.py)核验租约，再由[对账逻辑](../app/reconciliation.py)判断回执能否证明成功或允许再次发送。

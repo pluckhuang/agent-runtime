@@ -5,7 +5,7 @@ from fastapi import FastAPI
 app = FastAPI()
 
 
-@app.post("/v1/chat/completions")
+@app.post("/chat/completions")
 def complete(body: dict):
     prompt = body["messages"][0]["content"]
     output = ("摘要示例：" + prompt.partition("\n")[2]).encode()[: body["max_tokens"]].decode(errors="ignore")

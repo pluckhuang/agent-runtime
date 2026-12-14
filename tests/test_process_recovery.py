@@ -65,9 +65,9 @@ def operation_case(integration_services):
     factory = sessionmaker(bind=engine, expire_on_commit=False, autoflush=False)
     key = f"worker-crash-{uuid4()}"
     response = httpx.post(
-        f"{API_URL}/v1/tool-calls",
+        f"{API_URL}/v2/tool-calls",
         headers={"Idempotency-Key": key},
-        json={"tool": "get_customer", "arguments": {"customer_id": "customer-test-1"}},
+        json={"tool": "get_customer", "version": "1", "arguments": {"customer_id": "customer-test-1"}},
         timeout=10,
     )
     response.raise_for_status()
@@ -241,9 +241,9 @@ def test_reconciliation_runs_while_new_work_is_pending(operation_case):
         assert session.get(Operation, operation_id).status == "UNKNOWN"
 
     response = httpx.post(
-        f"{API_URL}/v1/tool-calls",
+        f"{API_URL}/v2/tool-calls",
         headers={"Idempotency-Key": f"busy-{uuid4()}"},
-        json={"tool": "get_customer", "arguments": {"customer_id": "another-customer"}},
+        json={"tool": "get_customer", "version": "1", "arguments": {"customer_id": "another-customer"}},
         timeout=10,
     )
     response.raise_for_status()

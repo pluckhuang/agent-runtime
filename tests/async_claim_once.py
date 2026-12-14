@@ -23,10 +23,11 @@ def main() -> None:
         raise TimeoutError("claim race did not start")
 
     response = httpx.post(
-        f"{api_url}/v1/workers/claim",
+        f"{api_url}/v2/workers/claim",
         headers=headers,
         json={
             "worker_id": worker_id,
+            "wait_seconds": 1,
             "tools": [{"name": "order.create_async", "version": "1"}],
         },
         timeout=20,

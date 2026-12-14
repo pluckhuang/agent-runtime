@@ -19,17 +19,15 @@ def lookup_tool_contract(
     *,
     tenant_id: str,
     tool_name: str,
-    version: str | None = None,
+    version: str,
 ) -> RuntimeToolContract | None:
-    query = select(RuntimeToolContract).where(
-        RuntimeToolContract.tenant_id == tenant_id,
-        RuntimeToolContract.tool_name == tool_name,
+    return session.scalar(
+        select(RuntimeToolContract).where(
+            RuntimeToolContract.tenant_id == tenant_id,
+            RuntimeToolContract.tool_name == tool_name,
+            RuntimeToolContract.contract_version == version,
+        )
     )
-    if version is not None:
-        query = query.where(RuntimeToolContract.contract_version == version)
-    else:
-        query = query.order_by(RuntimeToolContract.created_at.desc())
-    return session.scalar(query.limit(1))
 
 
 def validate_tool_input(contract: RuntimeToolContract, arguments: dict[str, Any]) -> dict[str, Any]:
