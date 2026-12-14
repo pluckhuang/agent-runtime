@@ -44,7 +44,7 @@ def _recover_operation_leases(session: Session, counts: dict[str, int]) -> None:
         select(Operation.operation_id, Operation.task_id)
         .join(Task, Task.task_id == Operation.task_id)
         .where(
-            Task.manifest_json["execution_mode"].as_string().in_(("external_tool", "external_worker_tool")),
+            Task.manifest_json["execution_mode"].as_string() == "external_worker_tool",
             Operation.status.in_(("CLAIMED", "DISPATCHED", "RECONCILING")),
             Operation.lease_until <= now,
         )

@@ -272,7 +272,7 @@ async def test_invalid_timeout_does_not_submit_work(timeout):
 
     async with AsyncRuntimeClient(transport=httpx.MockTransport(unexpected_submit)) as runtime:
         with pytest.raises(ValueError, match="timeout"):
-            await runtime.call(tool="order.create", version="1", call_key="test", arguments={}, timeout=timeout)
+            await runtime.call(tool="shipping.quote", version="1", call_key="test", arguments={}, timeout=timeout)
 
 
 @pytest.mark.asyncio

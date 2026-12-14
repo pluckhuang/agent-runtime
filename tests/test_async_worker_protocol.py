@@ -18,7 +18,7 @@ from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import sessionmaker
 
 from app.models import Attempt, Operation, utcnow
-from app.order_service.models import AsyncOrderRequest, Order
+from examples.order_service.models import AsyncOrderRequest, Order
 from app.recovery import recover_expired_work
 from examples.order_worker import AsyncCreateOrderInput
 
@@ -688,3 +688,32 @@ def test_real_order_query_maps_final_business_failure(async_worker_services):
     finally:
         _terminate(process, kill=True)
         _delete_operation_task(services, operation_id)
+
+
+@pytest.mark.order_integration
+def test_business_number_deduplicates_repeated_submission_and_rejects_reuse(async_worker_services):
+    """Downstream request counts and business outcomes are independently observable."""
+    key = uuid4().hex
+    args = _arguments(key)
+    operation_id = str(uuid4())
+    headers = {
+        "Authorization": "Bearer " + os.environ["ORDER_API_TOKEN"],
+        "X-Tenant-Id": "default",
+        "X-Operation-Id": operation_id,
+    }
+    url = f"{ORDER_SERVICE_URL}/async/orders"
+    with httpx.Client(headers=headers, timeout=10) as client:
+        first = client.post(url, json=args)
+        assert first.status_code == 202
+        second = client.post(url, json=args)
+        assert second.status_code == 202
+        assert second.json()["submission_count"] == 2
+        assert client.post(url, json={**args, "customer_id": "different"}).status_code == 409
+        assert client.post(url, json=args, headers={"X-Operation-Id": str(uuid4())}).status_code == 409
+    final = _wait_for_order_status(args["business_order_number"], "CREATED")
+    assert final["operation_id"] == operation_id and final["submission_count"] == 2
+    with async_worker_services.order_factory() as session:
+        assert (
+            session.scalar(select(func.count()).select_from(Order).where(Order.operation_id == operation_id))
+            == 1
+        )

@@ -13,10 +13,14 @@ from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 
 from app.db import SessionLocal
-from app.external_runtime import create_external_tool_call, operation_view
+from app.external_runtime import (
+    CALL_KEY_PREFIX,
+    UnknownToolError,
+    create_external_tool_call,
+    operation_view,
+)
 from app.models import Operation, RuntimeOperationPolicy, Task
 from app.runtime import IdempotencyConflict
-from app.tool_registry import InvalidToolArguments, UnknownToolError
 
 router = APIRouter(prefix="/v2/tool-calls", tags=["external tool calls"])
 MAX_TRANSACTION_ATTEMPTS = 5
@@ -111,8 +115,6 @@ def submit_tool_call(
         )
     except UnknownToolError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except InvalidToolArguments as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except IdempotencyConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
@@ -138,6 +140,16 @@ def get_tool_call(operation_id: str):
         if row is None:
             raise HTTPException(status_code=404, detail="Tool call not found")
         task, operation, policy = row
-        if task.manifest_json.get("execution_mode") not in {"external_tool", "external_worker_tool"}:
+        # Read stored tool calls independently of live registrations. Retiring
+        # a tool must not hide a completed receipt or make it executable again.
+        tools = (task.manifest_json or {}).get("tools")
+        if (
+            not task.request_key.startswith(CALL_KEY_PREFIX)
+            or not isinstance(tools, list)
+            or len(tools) != 1
+            or not isinstance(tools[0], dict)
+            or tools[0].get("tool_id") != operation.tool_name
+            or not isinstance(tools[0].get("version"), str)
+        ):
             raise HTTPException(status_code=404, detail="Tool call not found")
         return operation_view(session, task, operation, policy)

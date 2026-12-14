@@ -14,29 +14,27 @@ Agent Runtime 是一个用 Python 实现的 AI 工具执行与恢复原型。**�
 
 ## 快速验证重复提交
 
-在仓库根目录用 Docker Compose 启动本地服务。默认项目名为 `agent-runtime`，使用本机端口 8000 和 8005。端口被占用时，先执行 `export API_PORT=18000 ORDER_PORT=18005`。如果服务已经运行，先用 `docker compose ls` 确认项目名，在当前终端设置 `COMPOSE_PROJECT_NAME` 指向对应项目。
+Runtime 和业务 Worker 通过 `/v2` HTTP 接口通信。新增工具时，在业务进程注册一个执行函数和一个查询函数即可。Runtime 不需要安装业务代码，Worker 也不需要连接 Runtime 的 MySQL 或 Redis。
+
+在仓库根目录启动本机示例。Docker Compose 默认项目名为 `agent-runtime`，端口为 8000 和 8005。端口被占用时，先执行 `export API_PORT=18000 ORDER_PORT=18005`。复用运行中的项目时，请用 `docker compose ls` 确认项目名，设置 `COMPOSE_PROJECT_NAME` 指向它。
 
 ~~~bash
 test -f .env || cp .env.example .env
 docker compose up --build -d --wait
+docker compose exec -T api python -m examples.async_order_agent
+docker compose exec -T api python -m examples.async_order_agent
 ~~~
 
-用同一个调用键连续提交两次客户查询。示例通过 Compose 获取本机端口。
+两次应该都返回 `CREATED`，且 `operation_id`、`order_id` 相同。示例使用固定的调用键和业务单号。如果首次启动时工具还没注册，请查看 `docker compose logs order-worker`，注册完成后重跑原命令。要创建另一笔订单，同时更换 `CALL_KEY` 和 `BUSINESS_ORDER_NUMBER`。
+
+把返回的 `operation_id` 代入下面的查询命令。
 
 ~~~bash
-url="http://$(docker compose port api 8000)/v2/tool-calls"
-for attempt in 1 2; do
-  curl -fsS "$url" \
-    -H 'Content-Type: application/json' \
-    -H 'Idempotency-Key: demo-customer-42' \
-    -d '{"tool":"get_customer","version":"1","arguments":{"customer_id":"customer-42"}}'
-  echo
-done
+api="http://$(docker compose port api 8000)"
+curl -fsS "$api/v2/tool-calls/OPERATION_ID"
 ~~~
 
-两次响应中的 `operation_id` 应相同。调用状态可能不同，因为 Worker 可以在两次请求之间完成任务。将返回的编号替换到 `curl -fsS "$url/OPERATION_ID"` 中查询结果。
-
-`202` 表示 Runtime 已接收请求。复用同一调用键并改用不同的有效参数会返回 `409`。提交时必须提供工具版本，工具名和版本区分大小写。
+调用方也可直接向 `POST /v2/tool-calls` 提交 JSON，通过 `Idempotency-Key` 传入稳定的调用键。请求体必须包含 `tool`、`version` 和 `arguments`。工具名和版本区分大小写。`202` 表示已受理。同一键改用不同的有效参数会返回 `409`。
 
 ## 收到结果后怎么做
 
@@ -44,7 +42,7 @@ done
 | --- | --- |
 | `PENDING`、`CLAIMED`、`DISPATCHED` | 等待执行，保留调用编号 |
 | `AWAITING_RESULT`、`RECONCILING` | 下游仍在处理或 Worker 正在查证，继续查原调用 |
-| `UNKNOWN` | 查看 `automatic_query_stopped`。为真时用业务标识或回执人工核实，避免换键重发 |
+| `UNKNOWN` | 查看 `automatic_query_stopped`。为真时人工核实下游记录，否则等待下一次查证。不要换键重发 |
 | `SUCCEEDED` | 读取 `result` |
 | `FAILED` | 查看 `error`，处理已确认的失败 |
 
@@ -55,9 +53,9 @@ done
 | [文本长度](sdk/README.md) | 纯计算可以安全重算 | 在两个终端运行 SDK 示例 |
 | [模型生成文案](examples/llm_worker.py) | 按调用编号读取持久化回执，避免重复计费 | [本地模型演示](docs/operations.md#文案生成与费用演示) |
 | [异步下单](examples/order_worker.py) | 用提交前确定的业务单号查证，暂时查不到就继续等 | `docker compose exec -T api python -m examples.async_order_agent` |
-| [网关下单](examples/builtin_worker.py) | 订单服务提供持久幂等，核实未找到记录后才可用原键重试 | `docker compose exec -T api python -m examples.external_agent` |
+| [可安全重试的工具](tests/test_tool_retries.py) | 仅在工具明确支持持久幂等并查证下游无记录时，才允许原键重试 | [重试协议与验证](docs/architecture.md#有条件地重新执行) |
 
-默认查询工具 `get_customer`、`get_order` 和 `get_payment` 使用演示数据。结束后执行 `docker compose down` 保留数据卷。启用了模型演示时使用 `docker compose --profile llm down`。
+异步订单和模型示例均关闭 Runtime 自动重发。结束演示用 `docker compose down`。若启用了模型示例，执行 `docker compose --profile llm down`。这两条命令均保留数据卷。
 
 ## 组件分工
 
@@ -68,7 +66,7 @@ flowchart LR
     B -->|发布任务提示| R[Redis Pub/Sub]
     R -->|唤醒等待请求| B
     W[SDK Worker] <-->|HTTP 长轮询、续租和回报| B
-    W -->|执行或查证| T[业务服务或工具网关]
+    W -->|执行或查证| T[下游服务或业务回执库]
 ~~~
 
 Agent 选择工具并保存调用键。Runtime 用 MySQL 事务分配任务，Redis 通知等待中的请求。Worker 通过 HTTP 领取任务，按阶段执行工具或查询结果。漏掉通知时，Runtime 的定时扫描仍能找回到期任务。

@@ -1,4 +1,4 @@
-"""Regression cases specific to SDK scheduling, gateway evidence and model billing."""
+"""Regression cases specific to SDK scheduling, Worker claims and model billing."""
 
 import asyncio
 import os
@@ -13,8 +13,6 @@ from app.api import app
 from app.db import SessionLocal
 from app.models import Task
 from app.scheduling import Waiters
-from app.tool_registry import TOOL_REGISTRY
-from examples.builtin_worker import attach
 from examples.llm_worker import MODEL, PROMPT_VERSION, Generator, Ledger, ScriptInput
 
 
@@ -111,7 +109,6 @@ async def test_one_notification_only_wakes_one_matching_version():
 
 async def test_long_poll_timeout_and_worker_scope(monkeypatch):
     monkeypatch.setenv("RUNTIME_WORKER_TOKEN", "test")
-    monkeypatch.setenv("RUNTIME_BUILTIN_TOKEN", "different")
     from app import worker_api
 
     calls = []
@@ -140,77 +137,8 @@ async def test_long_poll_timeout_and_worker_scope(monkeypatch):
         metrics = (await client.get("/metrics")).text
         assert "runtime_execute_claims_total 1" in metrics
         assert "runtime_waiting_workers 0" in metrics
-        payload["tools"][0]["name"] = "order.create"
-        assert (await client.post("/v2/workers/claim", json=payload)).status_code == 403
-        payload["worker_id"] = "builtin:test"
+        client.headers["Authorization"] = "Bearer invalid"
         assert (await client.post("/v2/workers/claim", json=payload)).status_code == 401
-
-
-@pytest.mark.order_integration
-async def test_sdk_gateway_durable_absence_then_recover_committed_order(integration_services):
-    # No other Worker is running in this isolated profile. Simulate the two
-    # different send-barrier crashes using real gateway evidence.
-    label = uuid4().hex
-    worker = ToolWorker(
-        "http://test-api:8000", "builtin:" + label, api_key=os.environ["RUNTIME_BUILTIN_TOKEN"]
-    )
-    attach(worker, TOOL_REGISTRY["order.create"])
-    await worker.register()
-    tool = worker._tools[("order.create", "1")]
-    async with httpx.AsyncClient(base_url="http://test-api:8000") as client:
-        response = await client.post(
-            "/v2/tool-calls",
-            headers={"Idempotency-Key": label},
-            json={
-                "tool": "order.create",
-                "version": "1",
-                "arguments": {
-                    "customer_id": label,
-                    "currency": "USD",
-                    "items": [{"sku": "test", "quantity": 1, "unit_price_minor": 123}],
-                },
-            },
-        )
-        response.raise_for_status()
-        operation = response.json()
-        try:
-
-            async def claim(phase):
-                body = await worker._post(
-                    "/v2/workers/claim",
-                    {
-                        "worker_id": worker.worker_id,
-                        "tools": [{"name": "order.create", "version": "1"}],
-                    },
-                )
-                work = body["work"]
-                assert work["operation_id"] == operation["operation_id"] and work["phase"] == phase
-                return work
-
-            execute = tool.execute_handler
-
-            async def dropped_before_send(arguments, context):
-                raise RuntimeError("no remote record")
-
-            async def dropped_after_send(arguments, context):
-                receipt = await execute(arguments, context)
-                assert receipt.result["status_code"] in (200, 201)
-                raise RuntimeError("lost after creation")
-
-            tool.execute_handler = dropped_before_send
-            await worker._run_claim(await claim("execute"))
-            await worker._run_claim(await claim("query"))
-            tool.execute_handler = dropped_after_send
-            await worker._run_claim(await claim("execute"))
-            await worker._run_claim(await claim("query"))
-            state = (await client.get("/v2/tool-calls/" + operation["operation_id"])).json()
-            assert state["status"] == "SUCCEEDED"
-            assert state["dispatched_attempt_count"] == 2
-            assert state["reconcile_attempt_count"] == 2
-        finally:
-            await worker.aclose()
-            with SessionLocal.begin() as session:
-                session.execute(delete(Task).where(Task.task_id == operation["task_id"]))
 
 
 @pytest.mark.parametrize("backlog", [True, False])
@@ -222,16 +150,16 @@ async def test_simultaneous_probes_share_only_empty_responses(monkeypatch, backl
     release = asyncio.Event()
     waiters = Waiters()
 
-    async def run_claim(func, worker_id, requested, builtin):
+    async def run_claim(func, worker_id, requested):
         calls.append(worker_id)
         started.set()
         await release.wait()
         return {"owner": worker_id} if backlog else None
 
     monkeypatch.setattr(worker_api.asyncio, "to_thread", run_claim)
-    first = asyncio.create_task(worker_api._probe("A", {("tool", "1")}, False, waiters))
+    first = asyncio.create_task(worker_api._probe("A", {("tool", "1")}, waiters))
     await started.wait()
-    other = asyncio.create_task(worker_api._probe("B", {("tool", "1")}, False, waiters))
+    other = asyncio.create_task(worker_api._probe("B", {("tool", "1")}, waiters))
     await asyncio.sleep(0)
     release.set()
     results = await asyncio.gather(first, other)
@@ -336,7 +264,6 @@ async def test_model_restart_queries_only(integration_services, tmp_path, lost_b
 
 
 def test_runtime_exposes_only_versioned_tool_calls_and_long_polling():
-    from app.tool_gateway import app as gateway
     from app.worker_api import ClaimWorkerRequest
 
     assert set(app.openapi()["paths"]) == {
@@ -350,12 +277,13 @@ def test_runtime_exposes_only_versioned_tool_calls_and_long_polling():
         "/v2/workers/heartbeat",
         "/v2/workers/result",
     }
-    assert set(gateway.openapi()["paths"]) == {
-        "/health",
-        "/v2/tools/{tool_name}/execute",
-        "/v2/tools/{tool_name}/reconcile",
-    }
     schema = app.openapi()["components"]["schemas"]
     assert "version" in schema["ToolCallRequest"]["required"]
     options = ClaimWorkerRequest.model_json_schema()["properties"]["wait_seconds"]
     assert (options["minimum"], options["default"], options["maximum"]) == (1, 15, 30)
+
+
+def test_demo_order_service_is_async_only():
+    from examples.order_service.api import app as orders
+
+    assert set(orders.openapi()["paths"]) == {"/health", "/async/orders", "/async/orders/by-number"}

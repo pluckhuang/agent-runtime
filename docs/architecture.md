@@ -23,7 +23,19 @@
 | [纯计算](../sdk/README.md) | 示例只计算文本长度，没有外部写入，查询函数可以用原参数重新计算 |
 | [模型生成](../examples/llm_worker.py) | 用 `operation_id` 查业务回执。缺少回执时不再次请求模型。仅在本次请求明确被拒绝且未计费时，才按预算在处理函数内重试 |
 | [异步订单](../examples/order_worker.py) | 用原始参数中的业务单号查询，并核对 `operation_id`。查不到时继续查单，不再创建订单 |
-| [网关订单](../app/reconciliation.py) | [订单服务](../app/order_service/api.py)在同一事务内写入订单和永久幂等记录。[网关](../app/tool_gateway.py)核对未找到记录的业务错误、租户和幂等键。Runtime 再核对来源、调用编号、幂等键和当前令牌，允许按原键最多追加 4 次执行 |
+| [启用安全重试的工具](../tests/test_tool_retries.py) | Worker 查询下游并回报可追溯的无记录证据，Runtime 在原调用内进行有上限的重试 |
+
+## 有条件地重新执行
+
+默认 `max_safe_retries=0`。即使查不到结果，Runtime 也只会继续查证。开启重试前，业务方必须确认下游能持久绑定同一幂等键和请求内容，覆盖首次请求延迟到达、并发重发和完整恢复窗口。只要其中一项无法确认，就保持默认值。
+
+1. 注册工具时指定 `max_safe_retries`，范围 0 到 4。非零时 SDK 要求提供查询函数。上限和输入输出结构绑定到工具版本，提交时写入任务记录，不能在处理过程中调高。
+2. 执行函数将 `context.idempotency_key` 传给下游。查询函数从可信业务系统核对租户、请求、幂等键及无记录结论。符合条件才返回 `ToolResult.confirmed_absent(...)`。
+3. Runtime 检查该尝试属于查询阶段，校验租约、令牌、期限、调用编号、幂等键、持久幂等声明、证据引用和预算。Worker 负责查证下游事实，Runtime 无法独立验证外部凭据的真实性。共享令牌仅适合本机可信 Worker。未设置令牌时，Worker 接口拒绝服务。
+4. [回报事务](../app/remote_workers.py)同时写入查询证据、更新执行状态并新增 Outbox 事件。再次执行时沿用原参数、操作编号和幂等键，领取新的尝试编号与令牌。并发回报同一份查询结果只有一次能生效。
+5. 已用完预算后再次确认无记录，系统返回 `UNKNOWN` 并停止自动查询，错误为 `SAFE_RETRY_BUDGET_EXHAUSTED`。租约或期限失效的回报不能触发重试。普通 404、超时或缺少回执都不能充当无记录证据。
+
+例如上限设为 1 时，首次执行后最多补发一次。查询本身不占用执行预算。SDK 外部的 HTTP 客户端如果另行重试，下游实际收到的请求数可能更多，业务方要单独控制。
 
 ## 组件和数据流
 
@@ -33,12 +45,8 @@ flowchart LR
     B <--> D[(MySQL)]
     B -->|后台发布 Outbox| R[Redis Pub/Sub]
     R -->|按工具和版本唤醒| B
-    W[默认工具 SDK Worker] <-->|长轮询、续租、回报| B
-    W -->|下单| G[工具网关]
-    W -->|只读查询| H[示例业务服务]
-    G --> O[示例订单服务]
     C[异步订单 SDK Worker] <-->|注册、领取、回报| B
-    C -->|发单或查单| O
+    C -->|发单或查单| O[示例订单服务]
     L[文案 SDK Worker] <-->|同一 HTTP 协议| B
     L --> M[本地模拟模型]
     L --> F[(文案回执库)]
@@ -46,9 +54,7 @@ flowchart LR
     P[异步订单处理器] <--> S
 ~~~
 
-[调用入口](../app/external_runtime.py)在同一个 MySQL 事务中写入任务、工具版本、执行记录和待发布事件（Outbox）。[默认工具](../examples/builtin_worker.py)、异步订单和模型示例都使用同一套 Worker SDK。SDK 只访问 Runtime 的 HTTP 接口，具体业务函数自行连接其需要的服务。
-
-默认工具用[静态注册表](../app/tool_registry.py)定义。专用 Worker ID 以 `builtin:` 开头，使用独立的 `RUNTIME_BUILTIN_TOKEN`。其中 `order.create` 经过工具网关，三个只读工具直接访问示例业务服务。普通 Worker 使用 `RUNTIME_WORKER_TOKEN` 注册业务工具，不能登记或领取默认工具。
+[调用入口](../app/external_runtime.py)在同一个 MySQL 事务中写入任务、工具版本、执行记录和待发布事件（Outbox）。[异步订单](../examples/order_worker.py)和[模型示例](../examples/llm_worker.py)使用同一套 Worker SDK，通过 `RUNTIME_WORKER_TOKEN` 注册工具。订单服务、模型地址、业务凭据和查证逻辑由业务方管理。
 
 ## 任务怎样到达 Worker
 
@@ -76,12 +82,12 @@ stateDiagram-v2
     RECONCILING --> UNKNOWN: 证据不足或查询超时
     RECONCILING --> SUCCEEDED: 查到成功
     RECONCILING --> FAILED: 查到失败
-    RECONCILING --> PENDING: 网关订单符合安全重试条件
+    RECONCILING --> PENDING: 查询确认无记录且允许安全重试
 ~~~
 
 `DISPATCHED` 记录 Runtime 已允许本次发送。Worker 收不到确认也不会调用业务函数，所以该状态只能说明请求可能已发出。查询走独立的 `query` 阶段。此时操作保持 `RECONCILING`，只有本次查询的尝试记录会被标记为 `DISPATCHED`。
 
-业务工具的[自动查询窗口](../app/query_window.py)从创建调用时开始计算，默认 24 小时，包含排队和执行时间。期限到达仍未确认时，系统将调用置为 `UNKNOWN`，同时标记 `automatic_query_stopped`。停止查询后应使用原调用编号、业务标识或账单记录人工核实。静态注册的默认工具没有这个查询窗口，按各自的查证规则处理。
+业务工具的[自动查询窗口](../app/query_window.py)从创建调用时开始计算，默认 24 小时，包含排队和执行时间。期限到达仍未确认时，系统将调用置为 `UNKNOWN`，同时标记 `automatic_query_stopped`。停止查询后应使用原调用编号、业务标识或账单记录人工核实。重试不会重置期限。
 
 ## 怎样区分调用、尝试和下游幂等键
 
@@ -99,12 +105,12 @@ Worker 接口使用 `POST /v2/workers/` 前缀，传入 JSON。示例身份使�
 
 | 路径后缀 | 主要动作 |
 | --- | --- |
-| `register` | 固定工具名、版本、输入和可选的输出结构 |
+| `register` | 固定工具名、版本、输入结构、可选的输出结构和安全重试上限 |
 | `claim` | 传入 Worker ID、工具版本列表和 `wait_seconds`。无任务时返回 `{"work": null}` |
 | `dispatched` | 核验租约和两级令牌。只有明确收到 `ok=true` 才调用处理函数 |
 | `heartbeat` | 续租。收到 409 表示当前 Worker 已失去租约 |
-| `result` | 回报 `SUCCEEDED`、`FAILED`、`PENDING` 或 `UNKNOWN`。其中 `PENDING` 表示业务已受理，Runtime 进入 `AWAITING_RESULT` |
+| `result` | 回报 `SUCCEEDED`、`FAILED`、`PENDING`、`UNKNOWN` 或 `CONFIRMED_ABSENT`。最后一项仅限启用安全重试的查询函数。 `PENDING` 表示业务已受理，Runtime 进入 `AWAITING_RESULT` |
 
-[调度与领取](../app/remote_workers.py)共用候选任务筛选条件。领取先锁任务，再锁操作，复核状态、版本、可执行时间和查询期限。数据库事务在调用外部服务前结束。网关订单还会在下游请求发出前额外核验租约。
+[调度与领取](../app/remote_workers.py)共用候选任务筛选条件。领取先锁任务，再锁操作，复核状态、版本、可执行时间和查询期限。数据库事务在调用外部服务前结束。
 
 [模型回执与费用](operations.md#文案生成与费用演示) · [实测方法与限制](../benchmarks/README.md) · [项目首页](../README.md)

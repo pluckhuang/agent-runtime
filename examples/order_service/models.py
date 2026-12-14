@@ -1,15 +1,24 @@
-"""Durable order and idempotency records. All rows share one InnoDB transaction."""
+"""Async request, order and item records for the example business service."""
+
 from __future__ import annotations
 
 import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import BigInteger, ForeignKey, Index, Integer, JSON, String, UniqueConstraint
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    UniqueConstraint,
+)
 from sqlalchemy.dialects.mysql import DATETIME
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from app.order_service.db import Base
+from examples.order_service.db import Base
 
 
 def utcnow() -> datetime:
@@ -39,7 +48,6 @@ class Order(Base):
     items: Mapped[list["OrderItem"]] = relationship(
         back_populates="order", cascade="all, delete-orphan", order_by="OrderItem.line_no"
     )
-    idempotency: Mapped["IdempotencyRecord | None"] = relationship(back_populates="order", uselist=False)
 
 
 class OrderItem(Base):
@@ -55,29 +63,6 @@ class OrderItem(Base):
     line_total_minor: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
     order: Mapped[Order] = relationship(back_populates="items")
-
-
-class IdempotencyRecord(Base):
-    __tablename__ = "idempotency_records"
-    __table_args__ = (
-        UniqueConstraint("tenant_id", "idempotency_key", name="uq_order_idempotency_key"),
-        UniqueConstraint("tenant_id", "operation_id", name="uq_order_operation_id"),
-        UniqueConstraint("order_id", name="uq_order_idempotency_order"),
-        Index("ix_order_idempotency_order", "order_id"),
-    )
-
-    idempotency_record_id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
-    tenant_id: Mapped[str] = mapped_column(String(128, collation="utf8mb4_bin"), nullable=False)
-    idempotency_key: Mapped[str] = mapped_column(String(255, collation="utf8mb4_bin"), nullable=False)
-    operation_id: Mapped[str] = mapped_column(String(36), nullable=False)
-    request_hash: Mapped[str] = mapped_column(String(64), nullable=False)
-    order_id: Mapped[str] = mapped_column(
-        ForeignKey("orders.order_id", ondelete="RESTRICT"), nullable=False
-    )
-    result_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False, default=utcnow)
-
-    order: Mapped[Order] = relationship(back_populates="idempotency")
 
 
 class AsyncOrderRequest(Base):
@@ -107,4 +92,6 @@ class AsyncOrderRequest(Base):
     result_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     error_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False, default=utcnow)
-    updated_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False, default=utcnow, onupdate=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DATETIME(fsp=6), nullable=False, default=utcnow, onupdate=utcnow
+    )

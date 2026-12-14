@@ -3,17 +3,9 @@ name: agent-runtime
 x-app-environment: &app_environment
   DATABASE_URL: mysql+pymysql://runtime:runtime@mysql:3306/agent_runtime?charset=utf8mb4
   REDIS_URL: redis://redis:6379/0
-  BUSINESS_BASE_URL: http://business:8001
-  TOOL_GATEWAY_BASE_URL: http://tool-gateway:8004
-  TOOL_GATEWAY_SHARED_TOKEN: ${TOOL_GATEWAY_SHARED_TOKEN:-local-gateway-token}
   LOG_LEVEL: ${LOG_LEVEL:-INFO}
   RUNTIME_WORKER_TOKEN: ${RUNTIME_WORKER_TOKEN:-local-worker-token}
-  RUNTIME_BUILTIN_TOKEN: ${RUNTIME_BUILTIN_TOKEN:-local-builtin-token}
   RUNTIME_QUERY_WINDOW_SECONDS: ${RUNTIME_QUERY_WINDOW_SECONDS:-86400}
-
-x-test-app-environment: &test_app_environment
-  <<: *app_environment
-  BUSINESS_BASE_URL: http://mock-business:8003
 
 services:
   mysql:
@@ -65,27 +57,6 @@ services:
       start_period: 5s
     restart: unless-stopped
 
-  worker-1: &runtime_worker
-    build: .
-    command: ["python", "-m", "examples.builtin_worker"]
-    environment:
-      RUNTIME_BASE_URL: http://api:8000
-      RUNTIME_LONG_POLL_SECONDS: ${RUNTIME_LONG_POLL_SECONDS:-15}
-      RUNTIME_BUILTIN_TOKEN: ${RUNTIME_BUILTIN_TOKEN:-local-builtin-token}
-      TOOL_GATEWAY_SHARED_TOKEN: ${TOOL_GATEWAY_SHARED_TOKEN:-local-gateway-token}
-      BUSINESS_BASE_URL: http://business:8001
-      TOOL_GATEWAY_BASE_URL: http://tool-gateway:8004
-    depends_on:
-      tool-gateway:
-        condition: service_healthy
-      api:
-        condition: service_healthy
-      business:
-        condition: service_healthy
-    restart: unless-stopped
-
-  worker-2: *runtime_worker
-
   order-mysql:
     image: mysql:8.4
     environment:
@@ -106,7 +77,7 @@ services:
 
   order-service:
     build: .
-    command: ["python", "-m", "uvicorn", "app.order_service.api:app", "--host", "0.0.0.0", "--port", "8005"]
+    command: ["python", "-m", "uvicorn", "examples.order_service.api:app", "--host", "0.0.0.0", "--port", "8005"]
     environment:
       ORDER_DATABASE_URL: mysql+pymysql://orders:orders@order-mysql:3306/orders?charset=utf8mb4
       ORDER_API_TOKEN: ${ORDER_API_TOKEN:-local-order-token}
@@ -126,7 +97,7 @@ services:
 
   order-processor:
     build: .
-    command: ["python", "-m", "app.order_service.processor"]
+    command: ["python", "-m", "examples.order_service.processor"]
     environment:
       ORDER_DATABASE_URL: mysql+pymysql://orders:orders@order-mysql:3306/orders?charset=utf8mb4
     networks: [order-backend]
@@ -135,50 +106,12 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
-  tool-gateway:
-    build: .
-    command: ["python", "-m", "uvicorn", "app.tool_gateway:app", "--host", "0.0.0.0", "--port", "8004"]
-    environment:
-      DATABASE_URL: mysql+pymysql://runtime:runtime@mysql:3306/agent_runtime?charset=utf8mb4
-      ORDER_SERVICE_BASE_URL: http://order-service:8005
-      ORDER_API_TOKEN: ${ORDER_API_TOKEN:-local-order-token}
-      TOOL_GATEWAY_SHARED_TOKEN: ${TOOL_GATEWAY_SHARED_TOKEN:-local-gateway-token}
-    networks: [default, order-backend]
-    depends_on:
-      mysql:
-        condition: service_healthy
-      order-service:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8004/health',timeout=2)"]
-      interval: 5s
-      timeout: 3s
-      retries: 20
-      start_period: 5s
-    restart: unless-stopped
-
-  business:
-    build: .
-    command: ["python", "-m", "uvicorn", "app.tool_service:app", "--host", "0.0.0.0", "--port", "8001"]
-    environment:
-      LOG_LEVEL: ${LOG_LEVEL:-INFO}
-    expose:
-      - "8001"
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=2)"]
-      interval: 5s
-      timeout: 3s
-      retries: 20
-      start_period: 5s
-    restart: unless-stopped
-
   order-worker:
     build: .
     command: ["python", "-m", "examples.order_worker"]
     environment:
       RUNTIME_BASE_URL: http://api:8000
       RUNTIME_LONG_POLL_SECONDS: ${RUNTIME_LONG_POLL_SECONDS:-15}
-      RUNTIME_WORKER_ID: order-worker-1
       RUNTIME_WORKER_TOKEN: ${RUNTIME_WORKER_TOKEN:-local-worker-token}
       ORDER_SERVICE_BASE_URL: http://order-service:8005
       ORDER_API_TOKEN: ${ORDER_API_TOKEN:-local-order-token}
@@ -218,32 +151,16 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
-  mock-business:
-    build: .
-    command: ["python", "-m", "uvicorn", "tests.mock_business_service:app", "--host", "0.0.0.0", "--port", "8003"]
-    expose:
-      - "8003"
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8003/health', timeout=2)"]
-      interval: 5s
-      timeout: 3s
-      retries: 20
-      start_period: 5s
-    profiles: ["test"]
-    restart: unless-stopped
-
   test-api:
     build: .
     command: ["python", "-m", "uvicorn", "app.api:app", "--host", "0.0.0.0", "--port", "8000"]
     environment:
-      <<: *test_app_environment
+      <<: *app_environment
       RUNTIME_BACKGROUND: "0"
     depends_on:
       mysql:
         condition: service_healthy
       redis:
-        condition: service_healthy
-      mock-business:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
@@ -257,7 +174,7 @@ services:
     build: .
     command: ["python", "-m", "pytest", "-q"]
     environment:
-      <<: *test_app_environment
+      <<: *app_environment
       RUN_INTEGRATION: "1"
       RUN_ORDER_INTEGRATION: "1"
       ORDER_DATABASE_URL: mysql+pymysql://orders:orders@order-mysql:3306/orders?charset=utf8mb4
@@ -266,8 +183,6 @@ services:
     networks: [default, order-backend]
     depends_on:
       test-api:
-        condition: service_healthy
-      tool-gateway:
         condition: service_healthy
       order-service:
         condition: service_healthy

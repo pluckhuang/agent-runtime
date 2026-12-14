@@ -1,4 +1,5 @@
 """Database ownership for the independent order service."""
+
 from __future__ import annotations
 
 import os
@@ -28,7 +29,7 @@ SessionLocal = sessionmaker(bind=engine, expire_on_commit=False, autoflush=False
 
 
 def init_db() -> None:
-    from app.order_service import models  # noqa: F401
+    from examples.order_service import models  # noqa: F401
 
     Base.metadata.create_all(engine)
 

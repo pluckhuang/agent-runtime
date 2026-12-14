@@ -1,4 +1,5 @@
 """Persistent asynchronous order processor for the demo business service."""
+
 from __future__ import annotations
 
 import logging
@@ -7,9 +8,9 @@ import time
 
 from sqlalchemy import select
 
-from app.order_service.db import SessionLocal, init_db
-from app.order_service.models import AsyncOrderRequest, Order, OrderItem, utcnow
-from app.order_service.serialization import order_response
+from examples.order_service.db import SessionLocal, init_db
+from examples.order_service.models import AsyncOrderRequest, Order, OrderItem, utcnow
+from examples.order_service.serialization import order_response
 
 logger = logging.getLogger("order-processor")
 

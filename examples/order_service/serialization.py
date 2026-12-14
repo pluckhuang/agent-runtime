@@ -1,10 +1,11 @@
-"""Shared order response serialization for the API and durable processor."""
+"""Serialize the processor result for later status queries."""
+
 from __future__ import annotations
 
 from typing import Any
 
-from app.order_service.models import Order
-from app.order_service.schemas import OrderResponse
+from examples.order_service.models import Order
+from examples.order_service.schemas import OrderResponse
 
 
 def order_response(order: Order) -> dict[str, Any]:

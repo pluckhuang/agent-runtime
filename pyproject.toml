@@ -39,7 +39,7 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 markers = [
   "integration: requires running MySQL, Redis, or external services",
-  "order_integration: requires the independent order service and gateway",
+  "order_integration: requires the independent asynchronous order service",
   "recovery: exercises worker or API process recovery",
 ]
 

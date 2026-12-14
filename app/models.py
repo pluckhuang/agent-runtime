@@ -106,7 +106,6 @@ class Attempt(Base):
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="CLAIMED")
     request_started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    response_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
     response_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     error_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
@@ -151,6 +150,17 @@ class RuntimeToolContract(Base):
     input_schema_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
     output_schema_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
+
+
+class ToolRetryPolicy(Base):
+    """Explicit opt-in per immutable tool contract. An absent row disables re-execution."""
+
+    __tablename__ = "runtime_tool_retry_policies"
+
+    contract_id: Mapped[str] = mapped_column(
+        ForeignKey("runtime_tool_contracts.contract_id", ondelete="CASCADE"), primary_key=True
+    )
+    max_safe_retries: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
 class RuntimeOperationPolicy(Base):

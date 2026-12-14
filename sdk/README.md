@@ -41,7 +41,7 @@ async def main():
 asyncio.run(main())
 ~~~
 
-`run()` 自动注册工具，之后循环领取，一次处理一个任务。注册相同工具名和版本时，输入、输出结构须与原定义一致。修改结构时使用独立的工具版本。调用方必须显式指定工具版本。
+`run()` 自动注册工具，之后循环领取，一次处理一个任务。注册相同工具名和版本时，输入、输出结构和重试上限须与原定义一致。修改结构时使用独立的工具版本。调用方必须显式指定工具版本。
 
 ## 2. 调用工具
 
@@ -85,7 +85,7 @@ asyncio.run(main())
 | --- | --- |
 | `RuntimeWaitTimeout` | 只结束本次等待，用异常中的 `operation_id` 继续查询 |
 | `ToolCallFailed` | 检查已确认的失败原因和参数 |
-| `ToolCallUnresolved` | 自动查询已停止，用调用编号和业务回执核对下游结果 |
+| `ToolCallUnresolved` | 自动查询已停止，检查错误及业务回执，人工核实下游结果 |
 | HTTP 409 | 检查同一调用键是否绑定了不同的参数、工具或版本 |
 
 ## 4. 为有外部副作用的工具实现查询
@@ -103,7 +103,24 @@ asyncio.run(main())
 - 用 `@函数名.query` 注册查询函数。它可以读取原始参数和 `query_context`。Worker 在回报前退出时，`query_context` 可能为空，因此要在发送前就确定查证标识。示例见[异步订单](../examples/order_worker.py)和[模型回执](../examples/llm_worker.py)。
 - 注册查询函数后，执行与查询都要显式返回 `ToolResult`。没有查询函数时，SDK 在查询阶段返回 `UNKNOWN`。没有证据时，不要在查询函数里再次发起写操作或付费请求。
 
-## 5. 运行参数
+## 5. 何时允许再次执行
+
+`@worker.tool(..., max_safe_retries=0)` 默认禁用重发。异步订单和模型示例都使用该默认值。遇到 404、超时、一般异常或回执缺失时，返回 `ToolResult.unknown(...)`。已受理时返回 `ToolResult.pending(...)`。
+
+只有下游提供持久幂等和可靠的无记录查询时，才可以设置 `max_safe_retries=1` 至 `4`。执行函数必须始终传递 `context.idempotency_key`。在查询函数中校验下游返回的业务标识、租户、键和查证结论后，使用以下形式回报。这里的 `receipt` 来自已验证的业务查询。
+
+~~~python
+return ToolResult.confirmed_absent(
+    operation_id=receipt.operation_id,
+    idempotency_key=receipt.idempotency_key,
+    evidence_ref=receipt.audit_id,
+    durable_idempotency=True,
+)
+~~~
+
+`evidence_ref` 是非空的业务查证记录引用，最多 255 个字符，不要放入密钥或完整账单。Runtime 按当前调用和预算决定是否重新调度。查询函数本身不要发起写请求。详见[协议](../docs/architecture.md#有条件地重新执行)和[可运行测试](../tests/test_tool_retries.py)。
+
+## 6. 运行参数
 
 SDK 负责发送前确认、心跳和回报。默认每 5 秒续租，Runtime 默认租约为 30 秒。耗时的同步 I/O 应移出事件循环，避免阻塞续租。
 

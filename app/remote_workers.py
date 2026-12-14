@@ -7,19 +7,18 @@ import uuid
 from typing import Any, Literal
 
 from jsonschema import Draft202012Validator
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from referencing import Registry
 from sqlalchemy import and_, or_, select, tuple_
 from sqlalchemy.orm import Session
 
 from app.db import seconds_from_now, server_now
-from app.models import Attempt, Operation, RuntimeOperationPolicy, Task
+from app.models import Attempt, Operation, OutboxEvent, RuntimeOperationPolicy, Task
 from app.query_window import lock_policy, stop_if_expired
-from app.reconciliation import persist_lookup
 from app.remote_tools import lookup_tool_contract
 from app.runtime import finish_call
-from app.tool_registry import TOOL_REGISTRY, classify_response, manifest_allows_tool
 
+MAX_SAFE_RETRIES = 4
 TERMINAL_STATES = {"SUCCEEDED", "FAILED"}
 LEASE_SECONDS = max(1, min(300, int(os.getenv("RUNTIME_WORKER_LEASE_SECONDS", "30"))))
 
@@ -42,17 +41,42 @@ class WorkerIdentity(BaseModel):
     task_fencing_token: int = Field(ge=0)
 
 
+class AbsenceEvidence(BaseModel):
+    """A trusted Worker attests to the result of a downstream lookup."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    operation_id: str = Field(min_length=36, max_length=36)
+    idempotency_key: str = Field(min_length=1, max_length=255)
+    evidence_ref: str = Field(min_length=1, max_length=255, pattern=r"\S")
+    durable_idempotency: bool
+
+
 class WorkerResult(WorkerIdentity):
-    state: Literal["SUCCEEDED", "FAILED", "PENDING", "UNKNOWN"]
+    state: Literal["SUCCEEDED", "FAILED", "PENDING", "UNKNOWN", "CONFIRMED_ABSENT"]
+    retry_evidence: AbsenceEvidence | None = None
     result: Any = None
     error: dict[str, Any] | None = None
     query_context: Any = None
     next_poll_seconds: float | None = Field(default=None, ge=0.1, le=3600)
 
+    @model_validator(mode="after")
+    def check_evidence(self):
+        if self.state == "CONFIRMED_ABSENT":
+            if not self.retry_evidence or not self.retry_evidence.durable_idempotency:
+                raise ValueError("A verified lookup with durable idempotency is required")
+            if any(
+                item is not None
+                for item in (self.result, self.error, self.query_context, self.next_poll_seconds)
+            ):
+                raise ValueError("An absence report cannot include another outcome")
+        elif self.retry_evidence is not None:
+            raise ValueError("Only a confirmed absence can carry retry evidence")
+        return self
+
 
 def _manifest_tool(task: Task) -> tuple[str, str] | None:
     manifest = task.manifest_json or {}
-    if manifest.get("execution_mode") not in {"external_worker_tool", "external_tool"}:
+    if manifest.get("execution_mode") != "external_worker_tool":
         return None
     tools = manifest.get("tools") or []
     if len(tools) != 1 or not isinstance(tools[0], dict):
@@ -68,7 +92,7 @@ def _manifest_tool(task: Task) -> tuple[str, str] | None:
 def due_work(capabilities: set[tuple[str, str]], now):
     """Share eligibility between periodic wakeups and authoritative claims.
 
-    A wakeup may cover both roles. The caller still checks ownership and
+    The caller still checks ownership and
     revalidates the operation under row locks before issuing a lease.
     """
     version = Task.manifest_json["tools"][0]["version"].as_string()
@@ -76,17 +100,15 @@ def due_work(capabilities: set[tuple[str, str]], now):
     return (
         select(Operation.operation_id, Operation.task_id, Operation.tool_name, version.label("version"))
         .join(Task, Task.task_id == Operation.task_id)
-        .outerjoin(RuntimeOperationPolicy, RuntimeOperationPolicy.operation_id == Operation.operation_id)
+        .join(RuntimeOperationPolicy, RuntimeOperationPolicy.operation_id == Operation.operation_id)
         .where(
             tuple_(Operation.tool_name, version).in_(capabilities),
             Task.tenant_id == "default",
             Task.status == "RUNNING",
             Task.cancel_requested_at.is_(None),
             RuntimeOperationPolicy.stopped_at.is_(None),
-            or_(
-                mode == "external_tool",
-                and_(mode == "external_worker_tool", RuntimeOperationPolicy.query_deadline_at > now),
-            ),
+            mode == "external_worker_tool",
+            RuntimeOperationPolicy.query_deadline_at > now,
             or_(
                 and_(Operation.status == "PENDING", Operation.available_at <= now),
                 and_(
@@ -103,12 +125,9 @@ def claim_one(
 ) -> dict[str, Any] | None:
     if not capabilities:
         return None
-    builtin = worker_id.startswith("builtin:")
-    mode = "external_tool" if builtin else "external_worker_tool"
     candidates = session.execute(
         due_work(capabilities, server_now(session))
         .with_only_columns(Operation.operation_id, Operation.task_id)
-        .where(Task.manifest_json["execution_mode"].as_string() == mode)
         .order_by(Operation.available_at, Operation.created_at, Operation.status == "PENDING")
         .limit(limit)
     ).all()
@@ -123,21 +142,20 @@ def claim_one(
         )
         if operation is None or operation.status not in {"PENDING", "AWAITING_RESULT", "UNKNOWN"}:
             continue
-        policy = None if builtin else lock_policy(session, operation.operation_id)
+        policy = lock_policy(session, operation.operation_id)
         now = server_now(session)
         if operation.lease_owner is not None and operation.lease_until and operation.lease_until > now:
             continue
-        if not builtin and (
-            policy is None or policy.stopped_at is not None or policy.query_deadline_at <= now
-        ):
+        if policy is None or policy.stopped_at is not None or policy.query_deadline_at <= now:
             continue
         manifest_contract = _manifest_tool(task)
-        if manifest_contract is None or manifest_contract not in capabilities:
+        if (
+            manifest_contract is None
+            or manifest_contract not in capabilities
+            or manifest_contract[0] != operation.tool_name
+        ):
             continue
-        if builtin:
-            if not manifest_allows_tool(task.manifest_json, operation.tool_name):
-                continue
-        elif (
+        if (
             lookup_tool_contract(
                 session,
                 tenant_id=operation.tenant_id,
@@ -218,6 +236,7 @@ def _locked_identity(session: Session, identity: WorkerIdentity) -> tuple[Task, 
         return None
     valid = (
         task.status == "RUNNING"
+        and task.cancel_requested_at is None
         and task.fencing_token == identity.task_fencing_token
         and operation.lease_owner == identity.worker_id
         and operation.fencing_token == identity.operation_fencing_token
@@ -233,8 +252,6 @@ def _locked_identity(session: Session, identity: WorkerIdentity) -> tuple[Task, 
 
 def _window_allows_work(session: Session, operation: Operation, attempt: Attempt) -> bool:
     """Fence a late worker even when no background scanner has run yet."""
-    if operation.tool_name in TOOL_REGISTRY:
-        return True
     policy = lock_policy(session, operation.operation_id)
     if policy is None or policy.stopped_at is not None:
         return False
@@ -305,6 +322,65 @@ def _record_unresolved(operation: Operation, result: WorkerResult, phase: str) -
         operation.error_json = result.error or {"class": "WORKER_RESULT_UNKNOWN", "phase": phase}
 
 
+def _resolve_absence(
+    session: Session, task: Task, operation: Operation, attempt: Attempt, result: WorkerResult
+) -> str | None:
+    """Schedule at most one new execution per accepted proof, in this same transaction."""
+    if operation.status != "RECONCILING" or (attempt.response_json or {}).get("phase") != "query":
+        raise InvalidToolResult("Only a query can confirm absence")
+    evidence = result.retry_evidence
+    if (
+        evidence is None
+        or evidence.operation_id != operation.operation_id
+        or evidence.idempotency_key != operation.idempotency_key
+    ):
+        raise InvalidToolResult("Lookup evidence does not match the original call")
+    budget = task.manifest_json.get("max_safe_retries", 0)
+    if not 1 <= budget <= MAX_SAFE_RETRIES:
+        raise InvalidToolResult("Safe retries are disabled for this tool version")
+    policy = lock_policy(session, operation.operation_id)
+    if policy is None or policy.stopped_at is not None:
+        return None
+    now = server_now(session)
+    if stop_if_expired(operation, policy, now):
+        attempt.status = "UNKNOWN"
+        attempt.finished_at = now
+        attempt.error_json = operation.error_json
+        return None
+    if operation.lease_until is None or operation.lease_until <= now:
+        return None
+
+    attempt.status = result.state
+    attempt.finished_at = now
+    attempt.response_json = {"phase": "query", "retry_evidence": evidence.model_dump()}
+    operation.lease_owner = None
+    operation.lease_until = None
+    operation.reconcile_after = None
+    operation.state_version += 1
+    # The first dispatch is not a retry. Neither unacknowledged claims nor
+    # additional status lookups consume an execution from this budget.
+    if operation.dispatch_generation > budget or operation.dispatched_attempt_count > budget:
+        policy.stopped_at = now
+        operation.status = "UNKNOWN"
+        operation.error_json = {"class": "SAFE_RETRY_BUDGET_EXHAUSTED", "evidence_ref": evidence.evidence_ref}
+        return operation.status
+
+    operation.status = "PENDING"
+    operation.available_at = now
+    operation.current_attempt_id = None
+    operation.result_json = None
+    operation.error_json = None
+    operation.dispatch_generation += 1
+    session.add(
+        OutboxEvent(
+            operation_id=operation.operation_id,
+            generation=operation.dispatch_generation,
+            available_at=now,
+        )
+    )
+    return operation.status
+
+
 def complete_work(session: Session, result: WorkerResult) -> str | None:
     locked = _locked_identity(session, result)
     if locked is None:
@@ -315,35 +391,11 @@ def complete_work(session: Session, result: WorkerResult) -> str | None:
         "RECONCILING",
     }:
         return None
+    if result.state == "CONFIRMED_ABSENT":
+        return _resolve_absence(session, task, operation, attempt, result)
     if result.state in TERMINAL_STATES and not _window_allows_work(session, operation, attempt):
         return None
-    builtin = operation.tool_name in TOOL_REGISTRY
-    if builtin:
-        if not manifest_allows_tool(task.manifest_json, operation.tool_name):
-            raise ContractConflict("Built-in tool changed")
-        evidence = result.result if isinstance(result.result, dict) else {}
-        code = evidence.get("status_code")
-        payload = evidence.get("payload")
-        if type(code) is not int or not isinstance(payload, dict):
-            code, payload = None, None
-        attempt.response_status = code
-        if operation.status == "RECONCILING":
-            return persist_lookup(session, task, operation, attempt, payload, result.error)
-        state = classify_response(
-            operation.tool_name, operation.operation_id, operation.arguments_json, code, payload, result.error
-        )
-        error = (
-            None
-            if state == "SUCCEEDED"
-            else result.error
-            or {
-                "class": "BUSINESS_REJECTED" if state == "FAILED" else "UNCONFIRMED_HTTP_RESULT",
-                "status": code,
-                "body": payload,
-            }
-        )
-        result = result.model_copy(update={"state": state, "result": payload, "error": error})
-    if not builtin and result.state == "SUCCEEDED":
+    if result.state == "SUCCEEDED":
         manifest_contract = _manifest_tool(task)
         if manifest_contract is None:
             raise ContractConflict("Task no longer has the registered worker tool manifest")
@@ -376,10 +428,6 @@ def complete_work(session: Session, result: WorkerResult) -> str | None:
         operation.result_json = None
         operation.error_json = result.error or {"class": "BUSINESS_REJECTED"}
         operation.reconcile_after = None
-    elif builtin:
-        operation.status = "UNKNOWN"
-        operation.error_json = result.error
-        operation.reconcile_after = now
     else:
         # A late, non-terminal receipt is useful for manual reconciliation.
         policy = lock_policy(session, operation.operation_id)

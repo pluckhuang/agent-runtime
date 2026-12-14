@@ -3,51 +3,24 @@
 Run with ``python -m examples.order_worker``. The function code and order
 service credentials stay in this process; the Runtime only sends JSON work.
 """
+
 from __future__ import annotations
 
 import asyncio
 import os
-from typing import Annotated, Any
+import socket
+from typing import Any
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
-from pydantic import field_validator
-
 from production_runtime_sdk import ToolContext, ToolResult, ToolWorker
 
-Identifier = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
-Sku = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
-
-
-class OrderLine(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-    sku: Sku
-    quantity: Annotated[int, Field(ge=1, le=100_000)]
-    unit_price_minor: Annotated[int, Field(ge=0, le=9_000_000_000_000)]
-
-
-class AsyncCreateOrderInput(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
-
-    business_order_number: Identifier
-    customer_id: Identifier
-    currency: Annotated[str, Field(min_length=3, max_length=3)]
-    items: Annotated[list[OrderLine], Field(min_length=1, max_length=100)]
-
-    @field_validator("currency")
-    @classmethod
-    def uppercase_currency(cls, value: str) -> str:
-        normalized = value.upper()
-        if not normalized.isascii() or not normalized.isalpha():
-            raise ValueError("currency must be a three-letter alphabetic code")
-        return normalized
+from examples.order_service.schemas import AsyncCreateOrderInput
 
 
 def build_worker() -> tuple[ToolWorker, httpx.AsyncClient]:
     runtime = ToolWorker(
         os.getenv("RUNTIME_BASE_URL", "http://127.0.0.1:8000"),
-        os.getenv("RUNTIME_WORKER_ID", "order-worker-1"),
+        os.getenv("RUNTIME_WORKER_ID", f"order-{socket.gethostname()}"),
         api_key=os.getenv("RUNTIME_WORKER_TOKEN"),
         long_poll_seconds=int(os.getenv("RUNTIME_LONG_POLL_SECONDS", "15")),
         heartbeat_interval=float(os.getenv("RUNTIME_WORKER_HEARTBEAT_SECONDS", "5")),
@@ -105,7 +78,10 @@ def build_worker() -> tuple[ToolWorker, httpx.AsyncClient]:
         state = response.json()
         if state.get("operation_id") != context.operation_id:
             return ToolResult.failed(
-                {"code": "BUSINESS_ORDER_NUMBER_CONFLICT", "message": "Order number belongs to another operation"}
+                {
+                    "code": "BUSINESS_ORDER_NUMBER_CONFLICT",
+                    "message": "Order number belongs to another operation",
+                }
             )
         if state.get("status") == "CREATED":
             return ToolResult.succeeded(state["result"])

@@ -1,4 +1,5 @@
 """Small SDK for business-owned workers that execute Runtime tool calls."""
+
 from __future__ import annotations
 
 import asyncio
@@ -12,7 +13,7 @@ from pydantic import ConfigDict, TypeAdapter, create_model
 
 logger = logging.getLogger(__name__)
 
-ToolState = Literal["SUCCEEDED", "FAILED", "PENDING", "UNKNOWN"]
+ToolState = Literal["SUCCEEDED", "FAILED", "PENDING", "UNKNOWN", "CONFIRMED_ABSENT"]
 
 
 @dataclass(frozen=True)
@@ -38,6 +39,7 @@ class ToolResult:
     error: Any = None
     query_context: Any = None
     next_poll_seconds: float | None = None
+    retry_evidence: dict[str, Any] | None = None
 
     @classmethod
     def succeeded(cls, result: Any) -> "ToolResult":
@@ -48,10 +50,25 @@ class ToolResult:
         return cls("FAILED", error=error)
 
     @classmethod
-    def pending(
-        cls, query_context: Any = None, *, next_poll_seconds: float | None = None
-    ) -> "ToolResult":
+    def pending(cls, query_context: Any = None, *, next_poll_seconds: float | None = None) -> "ToolResult":
         return cls("PENDING", query_context=query_context, next_poll_seconds=next_poll_seconds)
+
+    @classmethod
+    def confirmed_absent(
+        cls, *, operation_id: str, idempotency_key: str, evidence_ref: str, durable_idempotency: bool
+    ) -> "ToolResult":
+        """Only for an authoritative query with an enduring same-key guarantee."""
+        if durable_idempotency is not True or not evidence_ref.strip():
+            raise ValueError("Verified absence and durable idempotency are required")
+        return cls(
+            "CONFIRMED_ABSENT",
+            retry_evidence={
+                "operation_id": operation_id,
+                "idempotency_key": idempotency_key,
+                "evidence_ref": evidence_ref,
+                "durable_idempotency": True,
+            },
+        )
 
     @classmethod
     def unknown(cls, error: Any = None, query_context: Any = None) -> "ToolResult":
@@ -65,6 +82,7 @@ class ToolHandler:
     input_model: Any | None
     output_schema: dict[str, Any] | None
     execute_handler: Callable[..., Any]
+    max_safe_retries: int
     query_handler: Callable[..., Any] | None = None
 
     def query(self, handler: Callable[..., Any]) -> Callable[..., Any]:
@@ -76,7 +94,10 @@ class ToolHandler:
 
     @property
     def registration(self) -> dict[str, Any]:
+        if self.max_safe_retries and self.query_handler is None:
+            raise ValueError("Safe retries require a query handler")
         return {
+            "max_safe_retries": self.max_safe_retries,
             "name": self.name,
             "version": self.version,
             "input_schema": _handler_schema(self.execute_handler, self.input_model),
@@ -230,8 +251,11 @@ class ToolWorker:
         version: str = "1",
         input_model: Any | None = None,
         output_schema: dict[str, Any] | None = None,
+        max_safe_retries: int = 0,
     ) -> Callable[[Callable[..., Any]], ToolHandler]:
-        """Register a local function; the Runtime receives only its schema."""
+        """Register schema and retry limit. Enable retries only for durably idempotent tools."""
+        if type(max_safe_retries) is not int or not 0 <= max_safe_retries <= 4:
+            raise ValueError("max_safe_retries must be an integer between 0 and 4")
         if not name.strip() or not version.strip():
             raise ValueError("tool name and version cannot be blank")
 
@@ -247,6 +271,7 @@ class ToolWorker:
                 input_model=input_model,
                 output_schema=output_schema,
                 execute_handler=handler,
+                max_safe_retries=max_safe_retries,
             )
             self._tools[key] = registered
             return registered
@@ -351,6 +376,10 @@ class ToolWorker:
                         )
                     allow_plain = tool.query_handler is None and work["phase"] == "execute"
                     outcome = _coerce_result(raw, allow_plain=allow_plain)
+                    if outcome.state == "CONFIRMED_ABSENT" and (
+                        work["phase"] != "query" or not tool.max_safe_retries
+                    ):
+                        raise ValueError("Only an opted-in query handler may request a safe retry")
                 except Exception as exc:
                     # Once DISPATCHED, an exception does not prove the external
                     # request had no effect. Ask the query handler to reconcile.
@@ -362,6 +391,7 @@ class ToolWorker:
             payload = {
                 **identity,
                 "state": outcome.state,
+                "retry_evidence": outcome.retry_evidence,
                 "result": _serialize(outcome.result),
                 "error": _error_payload(outcome.error),
                 "query_context": _serialize(outcome.query_context),
