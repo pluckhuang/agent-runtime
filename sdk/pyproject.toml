@@ -4,10 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "production-runtime-sdk"
-version = "0.1.0"
-description = "Python client for durable external tool calls"
+dynamic = ["version"]
+readme = "README.md"
+description = "Async Python client and HTTP worker SDK for Agent Runtime"
 requires-python = ">=3.12"
 dependencies = ["httpx>=0.28,<1", "pydantic>=2,<3"]
+
+[tool.setuptools.dynamic]
+version = {attr = "production_runtime_sdk.__version__"}
 
 [tool.setuptools.packages.find]
 where = ["."]

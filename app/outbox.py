@@ -6,15 +6,13 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.db import run_transaction, seconds_from_now, server_now
-from app.models import OutboxEvent
+from app.models import Operation, OutboxEvent, Task
 
-REDIS_QUEUE = "production-agent-runtime:operation-wakeups"
+CHANNEL = "production-agent-runtime:operation-wakeups:sdk"
 
 
 def publish_one(session_factory, redis_client, worker_id: str, lease_seconds: int) -> bool:
     """Publish one transactional Outbox event to Redis at least once."""
-    if redis_client is None:
-        return False
 
     def reserve(session: Session):
         now = server_now(session)
@@ -37,15 +35,21 @@ def publish_one(session_factory, redis_client, worker_id: str, lease_seconds: in
         event.fencing_token += 1
         event.publish_attempt_count += 1
         session.flush()
-        return (event.event_id, event.operation_id, event.generation, event.fencing_token)
+        payload = {"event_id": event.event_id, "operation_id": event.operation_id, "generation": event.generation}
+        name, version = session.execute(
+            select(Operation.tool_name, Task.manifest_json["tools"][0]["version"].as_string())
+            .join(Task, Task.task_id == Operation.task_id)
+            .where(Operation.operation_id == event.operation_id)
+        ).one()
+        payload.update(tool=name, version=version)
+        return event.event_id, payload, event.fencing_token
 
     reservation = run_transaction(session_factory, reserve)
     if reservation is None:
         return False
-    event_id, operation_id, generation, fence = reservation
+    event_id, payload, fence = reservation
     try:
-        payload = json.dumps({"event_id": event_id, "operation_id": operation_id, "generation": generation})
-        redis_client.lpush(REDIS_QUEUE, payload)
+        redis_client.publish(CHANNEL, json.dumps(payload))
     except Exception as exc:
         error_message = f"{type(exc).__name__}: {str(exc)[:500]}"
 

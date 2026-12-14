@@ -14,14 +14,14 @@ import pytest
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
+from app.order_service.db import engine
+from app.order_service.models import IdempotencyRecord, Order
+
 pytestmark = [pytest.mark.order_integration]
 
 
 if os.getenv("RUN_ORDER_INTEGRATION") != "1":
     pytest.skip("set RUN_ORDER_INTEGRATION=1 in the isolated order integration profile", allow_module_level=True)
-
-from app.order_service.db import engine
-from app.order_service.models import IdempotencyRecord, Order
 
 ORDER_SERVICE_BASE_URL = os.getenv("ORDER_SERVICE_BASE_URL", "http://order-service:8005").rstrip("/")
 ORDER_API_TOKEN = os.getenv("ORDER_API_TOKEN", "")

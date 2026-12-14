@@ -598,8 +598,8 @@ def test_real_order_submit_worker_sigkill_runtime_restart_then_query_only(async_
         _terminate(worker, kill=True)
         _wait_for_order_status(business_number, "CREATED")
         # Expire the API A worker's lease in MySQL, then kill the process that
-        # accepted the call. API B's first claim must run Recovery Scanner and
-        # only then return this operation as query work.
+        # accepted the call. API B's background scanner must recover
+        # this operation before a Worker can claim it as query work.
         with services.runtime_factory.begin() as session:
             operation = session.get(Operation, operation_id)
             assert operation is not None

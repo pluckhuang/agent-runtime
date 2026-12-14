@@ -7,7 +7,7 @@ import sys
 import time
 from pathlib import Path
 
-from app.worker import Worker
+from tests.default_tools import claim_tool
 
 
 def main() -> None:
@@ -20,15 +20,9 @@ def main() -> None:
             raise TimeoutError("claim race did not receive its start signal")
         time.sleep(0.01)
 
-    claim = Worker(worker_id=worker_id).claim_operation(operation_id)
-    result = None
-    if claim is not None:
-        result = {
-            "operation_id": claim.operation_id,
-            "worker_id": claim.worker_id,
-            "attempt_id": claim.attempt_id,
-            "operation_fencing_token": claim.operation_fencing_token,
-        }
+    result = claim_tool("order.create", worker_id)
+    if result is not None:
+        assert result["operation_id"] == operation_id
     Path(result_path).write_text(json.dumps(result), encoding="utf-8")
 
 

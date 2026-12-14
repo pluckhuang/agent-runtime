@@ -11,3 +11,5 @@ __all__ = [
     "ToolResult",
     "ToolWorker",
 ]
+
+__version__ = "0.3.0"

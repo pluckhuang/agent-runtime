@@ -1,24 +1,26 @@
 from __future__ import annotations
 
-import json
 import os
 import subprocess
 import sys
 import time
-from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
 import httpx
 import pytest
-from sqlalchemy import select
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import sessionmaker
 
 from app.models import Attempt, Operation, Task
-from app.outbox import REDIS_QUEUE
-from app.worker import Worker
 from app.recovery import recover_expired_work
-
+from app.scheduling import Waiters
+from tests.default_tools import (
+    callback,
+    claim_tool,
+    execute_claim,
+    expire_lease,
+    run_next,
+)
 
 BUSINESS_TEST_URL = "http://mock-business:8003"
 API_URL = "http://test-api:8000"
@@ -59,8 +61,7 @@ def _kill(process: subprocess.Popen) -> None:
 
 @pytest.fixture
 def operation_case(integration_services):
-    engine, redis_client = integration_services
-    redis_client.delete("production-agent-runtime:operation-wakeups")
+    engine, _ = integration_services
     factory = sessionmaker(bind=engine, expire_on_commit=False, autoflush=False)
     key = f"worker-crash-{uuid4()}"
     response = httpx.post(
@@ -91,7 +92,7 @@ def _launch_worker_crasher(phase: str, operation_id: str, marker: Path) -> subpr
             phase,
             operation_id,
             str(marker),
-            "2",
+            "get_customer",
         ],
         env=os.environ.copy(),
     )
@@ -111,7 +112,7 @@ def test_killed_worker_before_dispatch_is_reclaimed_and_sent_once(operation_case
         _kill(process)
 
     assert _business_stats()["dispatch_count"] == 0
-    time.sleep(2.2)
+    expire_lease(factory, operation_id)
     with factory.begin() as session:
         counts = recover_expired_work(session)
         operation = session.get(Operation, operation_id)
@@ -120,26 +121,16 @@ def test_killed_worker_before_dispatch_is_reclaimed_and_sent_once(operation_case
         assert operation.status == "PENDING"
         assert abandoned.status == "ABANDONED"
 
-    worker = Worker(
-        worker_id="worker-after-claimed-crash",
-        business_base_url=BUSINESS_TEST_URL,
-        redis_url=os.getenv("REDIS_URL"),
-        session_factory=factory,
+    claim = claim_tool("get_customer")
+    assert claim["operation_fencing_token"] >= 2
+    stale = dict(
+        claim,
+        worker_id=abandoned.worker_id,
+        attempt_id=attempt_id,
+        operation_fencing_token=abandoned.operation_fencing_token,
     )
-    claim = worker.claim_operation(operation_id)
-    assert claim is not None
-    assert claim.operation_fencing_token >= 2
-    with Session(factory.kw["bind"]) as session:
-        old_attempt = session.scalar(select(Attempt).where(Attempt.operation_id == operation_id).order_by(Attempt.attempt_no))
-        assert old_attempt is not None
-        stale_claim = replace(
-            claim,
-            worker_id=old_attempt.worker_id,
-            attempt_id=old_attempt.attempt_id,
-            operation_fencing_token=old_attempt.operation_fencing_token,
-        )
-    assert worker._mark_dispatched(stale_claim) is False
-    assert worker._execute(claim) == "SUCCEEDED"
+    assert callback(stale, "dispatched").status_code == 409
+    execute_claim(claim)
 
     with factory() as session:
         operation = session.get(Operation, operation_id)
@@ -164,7 +155,7 @@ def test_killed_worker_after_dispatched_barrier_stays_unknown_without_post(opera
         _kill(process)
 
     assert _business_stats()["dispatch_count"] == 0
-    time.sleep(2.2)
+    expire_lease(factory, operation_id)
     with factory.begin() as session:
         counts = recover_expired_work(session)
         operation = session.get(Operation, operation_id)
@@ -173,14 +164,8 @@ def test_killed_worker_after_dispatched_barrier_stays_unknown_without_post(opera
         assert operation.status == "UNKNOWN"
         assert attempt.status == "UNKNOWN"
 
-    worker = Worker(
-        worker_id="reconciler-after-dispatched-crash",
-        business_base_url=BUSINESS_TEST_URL,
-        redis_url=os.getenv("REDIS_URL"),
-        session_factory=factory,
-    )
-    assert worker.reconcile_operation(operation_id) == "UNKNOWN"
-    assert worker.process_once() is False
+    assert run_next("get_customer")
+    assert not run_next("get_customer")
     with factory() as session:
         operation = session.get(Operation, operation_id)
         operation_status = operation.status
@@ -195,22 +180,13 @@ def test_killed_worker_after_dispatched_barrier_stays_unknown_without_post(opera
 def test_external_response_loss_is_reconciled_without_duplicate_post(operation_case):
     factory, _, operation_id = operation_case
     _configure_business("drop_after_record")
-    worker = Worker(
-        worker_id="worker-response-lost",
-        business_base_url=BUSINESS_TEST_URL,
-        redis_url=os.getenv("REDIS_URL"),
-        session_factory=factory,
-    )
-
-    claim = worker.claim_operation(operation_id)
-    assert claim is not None
-    assert worker._execute(claim) == "UNKNOWN"
+    assert run_next("get_customer")
     with factory() as session:
         operation = session.get(Operation, operation_id)
         assert operation.status == "UNKNOWN"
 
-    # process_once sees UNKNOWN and performs GET reconciliation. It must not POST again.
-    assert worker.process_once() is True
+    # The SDK sees UNKNOWN and performs GET reconciliation. It must not POST again.
+    assert run_next("get_customer") is True
     with factory() as session:
         operation = session.get(Operation, operation_id)
         operation_status = operation.status
@@ -225,17 +201,9 @@ def test_external_response_loss_is_reconciled_without_duplicate_post(operation_c
 def test_unknown_without_remote_record_remains_unknown_and_is_not_reposted(operation_case):
     factory, _, operation_id = operation_case
     _configure_business("drop_without_record")
-    worker = Worker(
-        worker_id="worker-unknown-no-record",
-        business_base_url=BUSINESS_TEST_URL,
-        redis_url=os.getenv("REDIS_URL"),
-        session_factory=factory,
-    )
-    claim = worker.claim_operation(operation_id)
-    assert claim is not None
-    assert worker._execute(claim) == "UNKNOWN"
+    assert run_next("get_customer")
 
-    assert worker.process_once() is True
+    assert run_next("get_customer") is True
     with factory() as session:
         operation = session.get(Operation, operation_id)
         assert operation.status == "UNKNOWN"
@@ -243,7 +211,7 @@ def test_unknown_without_remote_record_remains_unknown_and_is_not_reposted(opera
     assert stats["dispatch_count"] == 1
     assert stats["reconcile_count"] == 1
 
-    assert worker.process_once() is False
+    assert run_next("get_customer") is False
     stats = _business_stats()
     assert stats["dispatch_count"] == 1
     assert stats["reconcile_count"] == 1
@@ -253,10 +221,12 @@ def test_unknown_without_remote_record_remains_unknown_and_is_not_reposted(opera
 def test_stale_wakeup_does_not_block_ready_work(operation_case):
     factory, _, operation_id = operation_case
     _configure_business("success")
-    worker = Worker(session_factory=factory, business_base_url=BUSINESS_TEST_URL)
 
-    worker.redis.lpush(REDIS_QUEUE, json.dumps({"operation_id": str(uuid4()), "generation": 1}))
-    assert worker.process_once() is True
+    waiters = Waiters()
+    waiting = waiters.subscribe({("get_customer", "1")})
+    waiters.notify(("get_customer", "stale-version"))
+    assert not waiting.is_set()
+    assert run_next("get_customer") is True
     with factory() as session:
         assert session.get(Operation, operation_id).status == "SUCCEEDED"
     assert _business_stats()["dispatch_count"] == 1
@@ -266,8 +236,7 @@ def test_stale_wakeup_does_not_block_ready_work(operation_case):
 def test_reconciliation_runs_while_new_work_is_pending(operation_case):
     factory, _, operation_id = operation_case
     _configure_business("drop_after_record")
-    worker = Worker(session_factory=factory, business_base_url=BUSINESS_TEST_URL)
-    assert worker.process_once()
+    assert run_next("get_customer")
     with factory() as session:
         assert session.get(Operation, operation_id).status == "UNKNOWN"
 
@@ -280,11 +249,11 @@ def test_reconciliation_runs_while_new_work_is_pending(operation_case):
     response.raise_for_status()
     other = response.json()
     try:
-        assert worker.process_once()
+        assert run_next("get_customer")
         with factory() as session:
             assert session.get(Operation, operation_id).status == "SUCCEEDED"
             assert session.get(Operation, other["operation_id"]).status == "PENDING"
-        assert worker.process_once()
+        assert run_next("get_customer")
         assert _business_stats()["dispatch_count"] == 2
     finally:
         with factory.begin() as session:

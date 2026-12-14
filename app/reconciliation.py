@@ -4,15 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Any, Callable
+from typing import Any
 
-from sqlalchemy import select
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import Session
 
 from app.db import seconds_from_now, server_now
 from app.models import Attempt, Operation, OutboxEvent, Task
 from app.runtime import finish_call
-from app.tool_adapters import ToolCallContext
 from app.tool_registry import (
     get_tool_definition,
     manifest_allows_tool,
@@ -20,94 +18,20 @@ from app.tool_registry import (
 )
 
 
-def reconcile_operation(
-    session_factory: sessionmaker,
-    operation_id: str,
-    worker_id: str,
-    lease_seconds: int,
-    lookup: Callable[[ToolCallContext], tuple[int, dict[str, Any]]],
-) -> str:
-    with session_factory.begin() as session:
-        claim = _reserve(session, operation_id, worker_id, lease_seconds)
-    if claim is None:
-        return "UNKNOWN"
-
-    try:
-        status_code, payload = lookup(claim)
-        error = None
-    except Exception as exc:
-        status_code, payload = None, None
-        error = {"class": type(exc).__name__, "message": str(exc)[:1000]}
-
-    with session_factory.begin() as session:
-        return _persist(session, claim, status_code, payload, error)
-
-
-def _reserve(
-    session: Session, operation_id: str, worker_id: str, lease_seconds: int
-) -> ToolCallContext | None:
-    operation = session.scalar(
-        select(Operation).where(Operation.operation_id == operation_id).with_for_update()
-    )
-    now = server_now(session)
-    if (
-        operation is None
-        or operation.status != "UNKNOWN"
-        or (operation.reconcile_after is not None and operation.reconcile_after > now)
-    ):
-        return None
-    task = session.get(Task, operation.task_id)
-    if task is not None and (task.manifest_json or {}).get("execution_mode") != "external_tool":
-        return None
-    operation.status = "RECONCILING"
-    operation.lease_owner = worker_id
-    operation.lease_until = seconds_from_now(lease_seconds)
-    operation.fencing_token += 1
-    operation.reconcile_attempt_count += 1
-    operation.state_version += 1
-    session.flush()
-    attempt = session.get(Attempt, operation.current_attempt_id) if operation.current_attempt_id else None
-    if attempt is None or task is None:
-        raise RuntimeError("UNKNOWN operation is missing its current Attempt or Task")
-    return ToolCallContext(
-        tool_name=operation.tool_name,
-        operation_id=operation.operation_id,
-        task_id=task.task_id,
-        tenant_id=operation.tenant_id,
-        attempt_id=attempt.attempt_id,
-        worker_id=worker_id,
-        operation_fencing_token=operation.fencing_token,
-        task_fencing_token=attempt.task_fencing_token,
-        idempotency_key=operation.idempotency_key,
-        arguments=dict(operation.arguments_json),
-    )
-
-
-def _persist(
+def persist_lookup(
     session: Session,
-    claim: ToolCallContext,
-    status_code: int | None,
+    task: Task,
+    operation: Operation,
+    attempt: Attempt,
     payload: dict[str, Any] | None,
-    error: dict[str, str] | None,
+    error: dict[str, Any] | None,
 ) -> str:
-    task = session.scalar(select(Task).where(Task.task_id == claim.task_id).with_for_update())
-    operation = session.scalar(
-        select(Operation).where(Operation.operation_id == claim.operation_id).with_for_update()
-    )
+    """Apply an SDK query to the rows already locked and fenced by complete_work."""
     now = server_now(session)
-    if (
-        task is None
-        or operation is None
-        or not (
-            operation.status == "RECONCILING"
-            and operation.lease_owner == claim.worker_id
-            and operation.fencing_token == claim.operation_fencing_token
-            and operation.lease_until is not None
-            and operation.lease_until > now
-            and operation.current_attempt_id == claim.attempt_id
-        )
-    ):
-        return operation.status if operation else "UNKNOWN"
+    status_code = attempt.response_status
+    attempt.finished_at = now
+    attempt.response_json = {"phase": "query", "evidence": payload}
+    attempt.status = "UNKNOWN"
     confirmed_result = payload.get("result") if isinstance(payload, dict) else None
     if operation.tool_name == "order.create":
         success_evidence = (
@@ -135,17 +59,7 @@ def _persist(
         operation.lease_until = None
         operation.reconcile_after = None
         operation.state_version += 1
-        attempt = session.get(Attempt, claim.attempt_id)
-        if attempt is not None:
-            # Preserve the original attempt's UNKNOWN outcome; the
-            # separate evidence explains how the Operation was resolved.
-            attempt.response_status = status_code
-            attempt.response_json = payload
-            attempt.error_json = {
-                "class": "RECONCILED_SUCCEEDED",
-                "original_attempt_status": "UNKNOWN",
-                "reconciliation_evidence": payload,
-            }
+        attempt.status = "SUCCEEDED"
         session.flush()
         finish_call(task, operation)
         return "SUCCEEDED"
@@ -161,7 +75,7 @@ def _persist(
         and payload.get("source") == "order_service"
         and payload.get("operation_id") == operation.operation_id
         and payload.get("idempotency_key") == operation.idempotency_key
-        and payload.get("reconcile_fencing_token") == claim.operation_fencing_token
+        and payload.get("reconcile_fencing_token") == operation.fencing_token
     )
     if (
         absence_evidence
@@ -169,17 +83,10 @@ def _persist(
         and manifest_allows_tool(task.manifest_json, operation.tool_name)
         and operation.dispatched_attempt_count <= definition.max_safe_retries
     ):
-        attempt = session.get(Attempt, claim.attempt_id)
-        if attempt is not None:
-            attempt.response_status = status_code
-            attempt.response_json = payload
-            attempt.error_json = {
-                "class": "DURABLE_ABSENCE_CONFIRMED",
-                "original_attempt_status": "UNKNOWN",
-                "idempotency_key": operation.idempotency_key,
-                "dispatch_attempt_number": operation.dispatched_attempt_count + 1,
-                "reconciliation_evidence": payload,
-            }
+        attempt.error_json = {
+            "class": "DURABLE_ABSENCE_CONFIRMED",
+            "dispatch_attempt_number": operation.dispatched_attempt_count + 1,
+        }
         operation.status = "PENDING"
         operation.available_at = now
         operation.lease_owner = None
@@ -224,4 +131,5 @@ def _persist(
         "error": error,
     }
     operation.state_version += 1
+    attempt.error_json = operation.error_json
     return "UNKNOWN"

@@ -1,30 +1,10 @@
 # Agent Runtime
 
-Agent 决定调用哪个工具。Runtime 保存调用、安排执行、查询结果，并在进程中断后恢复。接入方可以直接使用 HTTP 或 [Python SDK](sdk/production_runtime_sdk/)。
+用 Python 实现的 AI 工具执行与恢复原型。Agent 决定做什么，Runtime 保存调用并调度，业务 Worker 执行工具、查询下游结果。默认工具、异步订单和模拟模型统一使用 HTTP Worker SDK。
 
-## 订单提交后进程退出，怎么办？
+**要解决的问题**　下单请求超时后，订单可能已经创建。Runtime 记录发送前后的状态，让另一个 Worker 能按原业务单号查证。查不到时保留结果未知，避免盲目重复下单。
 
-如果订单系统已受理请求，但 Worker 在保存回执前退出，重复提交可能多下一笔订单。调用方先保存稳定的调用键，重启后凭原键和原参数取回执行编号。业务 Worker 用提交前就已确定的业务单号查询已有订单。
-
-~~~mermaid
-flowchart LR
-    A[Agent / Python SDK] -->|提交或查询| B[Runtime API]
-    B <--> D[(MySQL)]
-    D -->|Outbox| R[Redis 唤醒]
-    R --> W[内置 Worker]
-    W <--> D
-    W --> G[工具网关]
-    G --> O[示例订单服务]
-    C[业务 Worker] <-->|注册、领取、回报| B
-    C -->|发单或查单| O
-    O --> S[(订单库)]
-    P[异步订单处理器] <--> S
-~~~
-
-- **提交**　[调用入口](app/external_runtime.py)在 MySQL 事务内绑定调用键、参数、工具版本、执行记录和 Outbox 事件。同一任务只能有一条执行记录，允许多次尝试。
-- **执行**　[内置 Worker](app/worker.py)收到通知后重新检查数据库。Redis 通知丢失或过期时，Worker 仍可从 MySQL 领取任务。[业务 Worker](app/remote_workers.py)通过 HTTP 主动领取匹配的工具版本。
-- **恢复**　[恢复扫描](app/recovery.py)区分确认发送前后。确认前租约失效可重新领取，确认后若结果不明则先对账。租约和递增令牌可以拒绝过期回写，无法撤回已发出的网络请求。
-- **重试边界**　内置下单仅在[订单服务](app/order_service/api.py)明确返回对应租户、幂等键无记录且支持持久幂等时，才允许用原键最多重试 4 次。通用 HTTP 404 不够。异步下单遇到未知结果只查单，默认查询窗口为 24 小时，截止后转人工核对。
+[执行与恢复](docs/architecture.md) · [Python SDK 入门](sdk/README.md) · [配置、升级与故障测试](docs/operations.md) · [调度实测](benchmarks/README.md)
 
 ## 本机运行
 
@@ -37,6 +17,28 @@ docker compose exec -T api python -m examples.async_order_agent
 ~~~
 
 示例返回 `CREATED` 和订单编号。重复执行会取回同一笔订单。新建另一笔订单时，同时更换 `CALL_KEY` 和 `BUSINESS_ORDER_NUMBER`。停止服务用 `docker compose down`，数据卷会保留。
+
+## 试跑三条路径
+
+| 场景 | 使用的工具 | 如何确认结果 |
+| --- | --- | --- |
+| [异步下单](examples/order_worker.py) | `order.create_async@1` | 重复运行上面的命令，核对同一订单编号 |
+| [网关下单](examples/builtin_worker.py) | `order.create@1` | 运行 `docker compose exec -T api python -m examples.external_agent`，检查订单回执 |
+| [本地文案](examples/llm_worker.py) | `script.generate@1` | 按[演示步骤](docs/operations.md#文案生成与费用演示)连续提交两次，对比操作编号与模型请求次数 |
+
+## 调度设计
+
+~~~mermaid
+flowchart LR
+    A[Agent] -->|提交和查询| B[Runtime API]
+    B <-->|调用、尝试、租约、Outbox| D[(MySQL)]
+    B -->|发布任务提示| R[Redis Pub/Sub]
+    R -->|唤醒等待请求| B
+    W[SDK Worker] <-->|HTTP 长轮询、续租、结果| B
+    W --> T[业务服务或工具网关]
+~~~
+
+Worker 空闲时可以挂起一个 HTTP 请求。Runtime 等待期间归还数据库连接。Redis 通知到达后，API 唤醒匹配的请求，再用 MySQL 行锁分配任务。即使漏掉通知，定时扫描仍会发现到期任务。租约约束 Runtime 回写，外部副作用仍依赖业务查询或下游幂等。
 
 ## 提交和查询
 
@@ -57,24 +59,8 @@ curl -sS "$url" \
 | `UNKNOWN`、`RECONCILING` | 沿用原编号查询。若 `automatic_query_stopped` 为真，按业务单号人工核实 |
 | 其他执行中状态 | 继续等待或稍后查询 |
 
-## 接入工具
+默认查询工具还包括 `get_order` 和 `get_payment`，都返回演示数据。要新增业务工具，请按 [SDK 示例](sdk/README.md)注册自己的函数和查询逻辑。
 
-- **内置工具**在[工具注册表](app/tool_registry.py)定义输入。`order.create` 通过网关访问独立订单服务。`get_customer`、`get_order`、`get_payment` 返回演示数据。
-- **业务工具**由业务 Worker 注册版本、发送函数和查询函数。参考[异步订单 Worker](examples/order_worker.py) 和[调用示例](examples/async_order_agent.py)。存在多个版本时，新调用需指定版本。首次提交后，重试沿用该版本和查询期限。
+## 项目范围
 
-使用 Python 3.12 或更高版本时，可在虚拟环境运行 `python -m pip install ./sdk`。示例从 `RUNTIME_BASE_URL` 读取服务地址，默认为 `http://127.0.0.1:8000`。调用方等待超时不会取消订单，保存 `operation_id` 即可通过 `get` 或 `wait` 继续查询。
-
-## 回归测试
-
-[故障测试](tests/test_async_worker_protocol.py)会强制终止工作进程，重启后同时核对订单提交次数和实际订单数。[查询期限测试](tests/test_remote_query_deadline.py)覆盖并发重放、租约竞争和迟到回执。
-
-使用独立 Compose 项目。最后一条命令只清理该测试项目及其数据卷。
-
-~~~bash
-export ORDER_PORT=18264
-docker compose --env-file /dev/null -p agent-runtime-check --profile test build order-service order-processor tool-gateway test-api mock-business order-tests
-docker compose --env-file /dev/null -p agent-runtime-check --profile test run --rm order-tests
-docker compose --env-file /dev/null -p agent-runtime-check --profile test down -v
-~~~
-
-当前配置仅供本机单租户演示。调用接口未配置用户认证和工具授权。请勿将其直接暴露到公网。
+这是个人单租户 MVP。服务端使用 FastAPI、SQLAlchemy、MySQL 8.4 和 Redis 7。Python SDK 仅依赖 HTTPX 和 Pydantic。调用接口尚未实现用户认证和按工具授权，本机样例令牌仅供演示。请保持本机访问。模型示例使用本地模拟服务，费用与性能数据仅说明当前实验条件下的行为。

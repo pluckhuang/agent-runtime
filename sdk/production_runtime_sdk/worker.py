@@ -203,6 +203,7 @@ class ToolWorker:
         poll_interval: float = 0.25,
         heartbeat_interval: float = 5.0,
         request_timeout: float = 10.0,
+        long_poll_seconds: int = 0,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         if not worker_id.strip():
@@ -210,6 +211,10 @@ class ToolWorker:
         if poll_interval <= 0 or heartbeat_interval <= 0:
             raise ValueError("poll_interval and heartbeat_interval must be positive")
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        if type(long_poll_seconds) is not int or not 0 <= long_poll_seconds <= 30:
+            raise ValueError("long_poll_seconds must be an integer between 0 and 30")
+        self.long_poll_seconds = long_poll_seconds
+        self.request_timeout = request_timeout
         self.worker_id = worker_id
         self.poll_interval = poll_interval
         self.heartbeat_interval = heartbeat_interval
@@ -278,10 +283,10 @@ class ToolWorker:
         capabilities = [{"name": name, "version": version} for name, version in self._tools]
         while not stop_event.is_set():
             try:
-                response = await self._post(
-                    "/v1/workers/claim",
-                    {"worker_id": self.worker_id, "tools": capabilities},
-                )
+                payload = {"worker_id": self.worker_id, "tools": capabilities}
+                if self.long_poll_seconds:
+                    payload["wait_seconds"] = self.long_poll_seconds
+                response = await self._post("/v1/workers/claim", payload)
                 work = response.get("work")
                 if work is None:
                     await _wait_or_stop(stop_event, self.poll_interval)
@@ -389,7 +394,10 @@ class ToolWorker:
                 logger.exception("Heartbeat could not reach Runtime for %s", identity["operation_id"])
 
     async def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
-        response = await self._client.post(path, json=payload)
+        timeout = self.request_timeout
+        if path == "/v1/workers/claim":
+            timeout += self.long_poll_seconds
+        response = await self._client.post(path, json=payload, timeout=timeout)
         response.raise_for_status()
         if response.status_code == 204 or not response.content:
             return {}

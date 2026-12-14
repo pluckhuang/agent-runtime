@@ -9,14 +9,16 @@ from typing import Any, Literal
 from jsonschema import Draft202012Validator
 from pydantic import BaseModel, ConfigDict, Field
 from referencing import Registry
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, or_, select, tuple_
 from sqlalchemy.orm import Session
 
 from app.db import seconds_from_now, server_now
 from app.models import Attempt, Operation, RuntimeOperationPolicy, Task
 from app.query_window import lock_policy, stop_if_expired
+from app.reconciliation import persist_lookup
 from app.remote_tools import lookup_tool_contract
 from app.runtime import finish_call
+from app.tool_registry import TOOL_REGISTRY, classify_response, manifest_allows_tool
 
 TERMINAL_STATES = {"SUCCEEDED", "FAILED"}
 LEASE_SECONDS = max(1, min(300, int(os.getenv("RUNTIME_WORKER_LEASE_SECONDS", "30"))))
@@ -50,7 +52,7 @@ class WorkerResult(WorkerIdentity):
 
 def _manifest_tool(task: Task) -> tuple[str, str] | None:
     manifest = task.manifest_json or {}
-    if manifest.get("execution_mode") != "external_worker_tool":
+    if manifest.get("execution_mode") not in {"external_worker_tool", "external_tool"}:
         return None
     tools = manifest.get("tools") or []
     if len(tools) != 1 or not isinstance(tools[0], dict):
@@ -63,45 +65,51 @@ def _manifest_tool(task: Task) -> tuple[str, str] | None:
     return name, version
 
 
+def due_work(capabilities: set[tuple[str, str]], now):
+    """Share eligibility between periodic wakeups and authoritative claims.
+
+    A wakeup may cover both roles. The caller still checks ownership and
+    revalidates the operation under row locks before issuing a lease.
+    """
+    version = Task.manifest_json["tools"][0]["version"].as_string()
+    mode = Task.manifest_json["execution_mode"].as_string()
+    return (
+        select(Operation.operation_id, Operation.task_id, Operation.tool_name, version.label("version"))
+        .join(Task, Task.task_id == Operation.task_id)
+        .outerjoin(RuntimeOperationPolicy, RuntimeOperationPolicy.operation_id == Operation.operation_id)
+        .where(
+            tuple_(Operation.tool_name, version).in_(capabilities),
+            Task.tenant_id == "default",
+            Task.status == "RUNNING",
+            Task.cancel_requested_at.is_(None),
+            RuntimeOperationPolicy.stopped_at.is_(None),
+            or_(
+                mode == "external_tool",
+                and_(mode == "external_worker_tool", RuntimeOperationPolicy.query_deadline_at > now),
+            ),
+            or_(
+                and_(Operation.status == "PENDING", Operation.available_at <= now),
+                and_(
+                    Operation.status.in_(("AWAITING_RESULT", "UNKNOWN")),
+                    or_(Operation.reconcile_after.is_(None), Operation.reconcile_after <= now),
+                ),
+            ),
+        )
+    )
+
+
 def claim_one(
     session: Session, worker_id: str, capabilities: set[tuple[str, str]], *, limit: int
 ) -> dict[str, Any] | None:
-    now = server_now(session)
     if not capabilities:
         return None
-    capability_filter = or_(
-        *[
-            and_(
-                Operation.tool_name == tool_name,
-                Task.manifest_json["tools"][0]["version"].as_string() == version,
-            )
-            for tool_name, version in capabilities
-        ]
-    )
-    query_due_filter = or_(
-        and_(
-            Operation.status == "PENDING",
-            Operation.available_at <= now,
-        ),
-        and_(
-            Operation.status.in_(("AWAITING_RESULT", "UNKNOWN")),
-            or_(Operation.reconcile_after.is_(None), Operation.reconcile_after <= now),
-        ),
-    )
+    builtin = worker_id.startswith("builtin:")
+    mode = "external_tool" if builtin else "external_worker_tool"
     candidates = session.execute(
-        select(Operation.operation_id, Operation.task_id)
-        .join(Task, Task.task_id == Operation.task_id)
-        .join(RuntimeOperationPolicy, RuntimeOperationPolicy.operation_id == Operation.operation_id)
-        .where(
-            capability_filter,
-            Task.manifest_json["execution_mode"].as_string() == "external_worker_tool",
-            query_due_filter,
-            RuntimeOperationPolicy.query_deadline_at > now,
-            RuntimeOperationPolicy.stopped_at.is_(None),
-            Task.status == "RUNNING",
-            Task.cancel_requested_at.is_(None),
-        )
-        .order_by(Operation.available_at, Operation.created_at)
+        due_work(capabilities, server_now(session))
+        .with_only_columns(Operation.operation_id, Operation.task_id)
+        .where(Task.manifest_json["execution_mode"].as_string() == mode)
+        .order_by(Operation.available_at, Operation.created_at, Operation.status == "PENDING")
         .limit(limit)
     ).all()
     for operation_id, task_id in candidates:
@@ -115,22 +123,29 @@ def claim_one(
         )
         if operation is None or operation.status not in {"PENDING", "AWAITING_RESULT", "UNKNOWN"}:
             continue
-        policy = lock_policy(session, operation.operation_id)
+        policy = None if builtin else lock_policy(session, operation.operation_id)
         now = server_now(session)
         if operation.lease_owner is not None and operation.lease_until and operation.lease_until > now:
             continue
-        if policy is None or policy.stopped_at is not None or policy.query_deadline_at <= now:
+        if not builtin and (
+            policy is None or policy.stopped_at is not None or policy.query_deadline_at <= now
+        ):
             continue
         manifest_contract = _manifest_tool(task)
         if manifest_contract is None or manifest_contract not in capabilities:
             continue
-        contract = lookup_tool_contract(
-            session,
-            tenant_id=operation.tenant_id,
-            tool_name=manifest_contract[0],
-            version=manifest_contract[1],
-        )
-        if contract is None:
+        if builtin:
+            if not manifest_allows_tool(task.manifest_json, operation.tool_name):
+                continue
+        elif (
+            lookup_tool_contract(
+                session,
+                tenant_id=operation.tenant_id,
+                tool_name=manifest_contract[0],
+                version=manifest_contract[1],
+            )
+            is None
+        ):
             continue
         phase = "execute" if operation.status == "PENDING" else "query"
         if phase == "query" and operation.reconcile_after is not None and operation.reconcile_after > now:
@@ -218,6 +233,8 @@ def _locked_identity(session: Session, identity: WorkerIdentity) -> tuple[Task, 
 
 def _window_allows_work(session: Session, operation: Operation, attempt: Attempt) -> bool:
     """Fence a late worker even when no background scanner has run yet."""
+    if operation.tool_name in TOOL_REGISTRY:
+        return True
     policy = lock_policy(session, operation.operation_id)
     if policy is None or policy.stopped_at is not None:
         return False
@@ -293,14 +310,40 @@ def complete_work(session: Session, result: WorkerResult) -> str | None:
     if locked is None:
         return None
     task, operation, attempt = locked
-    if attempt.status not in {"DISPATCHED", "RUNNING"} or operation.status not in {
+    if attempt.status != "DISPATCHED" or operation.status not in {
         "DISPATCHED",
         "RECONCILING",
     }:
         return None
     if result.state in TERMINAL_STATES and not _window_allows_work(session, operation, attempt):
         return None
-    if result.state == "SUCCEEDED":
+    builtin = operation.tool_name in TOOL_REGISTRY
+    if builtin:
+        if not manifest_allows_tool(task.manifest_json, operation.tool_name):
+            raise ContractConflict("Built-in tool changed")
+        evidence = result.result if isinstance(result.result, dict) else {}
+        code = evidence.get("status_code")
+        payload = evidence.get("payload")
+        if type(code) is not int or not isinstance(payload, dict):
+            code, payload = None, None
+        attempt.response_status = code
+        if operation.status == "RECONCILING":
+            return persist_lookup(session, task, operation, attempt, payload, result.error)
+        state = classify_response(
+            operation.tool_name, operation.operation_id, operation.arguments_json, code, payload, result.error
+        )
+        error = (
+            None
+            if state == "SUCCEEDED"
+            else result.error
+            or {
+                "class": "BUSINESS_REJECTED" if state == "FAILED" else "UNCONFIRMED_HTTP_RESULT",
+                "status": code,
+                "body": payload,
+            }
+        )
+        result = result.model_copy(update={"state": state, "result": payload, "error": error})
+    if not builtin and result.state == "SUCCEEDED":
         manifest_contract = _manifest_tool(task)
         if manifest_contract is None:
             raise ContractConflict("Task no longer has the registered worker tool manifest")
@@ -333,6 +376,10 @@ def complete_work(session: Session, result: WorkerResult) -> str | None:
         operation.result_json = None
         operation.error_json = result.error or {"class": "BUSINESS_REJECTED"}
         operation.reconcile_after = None
+    elif builtin:
+        operation.status = "UNKNOWN"
+        operation.error_json = result.error
+        operation.reconcile_after = now
     else:
         # A late, non-terminal receipt is useful for manual reconciliation.
         policy = lock_policy(session, operation.operation_id)

@@ -110,19 +110,15 @@ def _authorize_request(
         if stored_arguments != operation.arguments_json or supplied_arguments != stored_arguments:
             raise HTTPException(status_code=409, detail="Operation arguments changed")
 
-        if reconcile:
-            authorized = (
-                operation.status == "RECONCILING"
-                and attempt.status == "UNKNOWN"
-                and attempt.operation_fencing_token < operation.fencing_token
-            )
-        else:
-            authorized = (
-                operation.status in {"DISPATCHED", "RUNNING"}
-                and attempt.worker_id == request.worker_id
-                and attempt.operation_fencing_token == operation.fencing_token
-                and attempt.status in {"DISPATCHED", "RUNNING"}
-            )
+        expected_phase = "query" if reconcile else "execute"
+        expected_state = "RECONCILING" if reconcile else "DISPATCHED"
+        authorized = (
+            operation.status == expected_state
+            and attempt.status == "DISPATCHED"
+            and attempt.worker_id == request.worker_id
+            and attempt.operation_fencing_token == operation.fencing_token
+            and (attempt.response_json or {}).get("phase") == expected_phase
+        )
         if not authorized:
             raise HTTPException(status_code=409, detail="Attempt is not the active authorized attempt")
 

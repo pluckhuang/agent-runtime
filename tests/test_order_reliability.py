@@ -6,6 +6,7 @@ Runtime DB and order-service DB use separate MySQL databases and engines.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import subprocess
@@ -19,14 +20,21 @@ from uuid import uuid4
 import httpx
 import pytest
 import redis
-from sqlalchemy import create_engine, func, select, text, update
+from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import sessionmaker
 
 from app.models import Attempt, Operation, OutboxEvent, Task
 from app.order_service.models import IdempotencyRecord, Order
+from app.outbox import CHANNEL, publish_one
 from app.recovery import recover_expired_work
-from app.worker import REDIS_QUEUE, Worker
-
+from app.scheduling import Waiters, listen
+from tests.default_tools import (
+    callback,
+    claim_tool,
+    execute_claim,
+    expire_lease,
+    run_next,
+)
 
 API_URL = os.getenv("ORDER_RUNTIME_API_URL", "http://test-api:8000")
 ORDER_SERVICE_URL = os.getenv("ORDER_SERVICE_BASE_URL", "http://order-service:8005")
@@ -101,8 +109,6 @@ def _start_order_task(services: OrderTestServices, label: str) -> tuple[str, str
 @pytest.fixture
 def order_case(order_services: OrderTestServices):
     # The order-tests profile runs pytest serially and has no background Worker.
-    # Clearing only the wakeup list leaves durable Outbox rows intact.
-    order_services.redis_client.delete(REDIS_QUEUE)
     label = uuid4().hex
     task_id, operation_id, payload = _start_order_task(order_services, label)
     with order_services.runtime_factory() as session:
@@ -117,10 +123,6 @@ def order_case(order_services: OrderTestServices):
             session.delete(task)
 
 
-def _new_worker(services: OrderTestServices, name: str, *, lease_seconds: int = 10) -> Worker:
-    return Worker(worker_id=name, lease_seconds=lease_seconds, session_factory=services.runtime_factory)
-
-
 def _wait_for_marker(path: Path, process: subprocess.Popen, timeout: float = 30) -> str:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -133,16 +135,16 @@ def _wait_for_marker(path: Path, process: subprocess.Popen, timeout: float = 30)
     raise AssertionError("timed out waiting for worker crash marker")
 
 
-def _launch_crasher(phase: str, operation_id: str, marker: Path, lease_seconds: int = 2) -> subprocess.Popen:
+def _launch_crasher(phase: str, operation_id: str, marker: Path) -> subprocess.Popen:
     return subprocess.Popen(
         [
             sys.executable,
             "-m",
-            "tests.order_crash_worker",
+            "tests.crash_worker",
             phase,
             operation_id,
             str(marker),
-            str(lease_seconds),
+            "order.create",
         ],
         env=os.environ.copy(),
         stdout=subprocess.PIPE,
@@ -182,21 +184,6 @@ def _kill(process: subprocess.Popen) -> None:
     process.wait(timeout=5)
 
 
-def _wait_until_lease_expires(services: OrderTestServices, operation_id: str, timeout: float = 15) -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        with services.runtime_factory() as session:
-            operation = session.get(Operation, operation_id)
-            if operation is not None:
-                expired = session.scalar(
-                    select(func.utc_timestamp() >= operation.lease_until)
-                ) if operation.lease_until is not None else True
-                if expired:
-                    return
-        time.sleep(0.1)
-    raise AssertionError(f"operation lease did not expire: {operation_id}")
-
-
 def _order_count(services: OrderTestServices, customer_id: str) -> int:
     with services.order_factory() as session:
         return session.scalar(select(func.count()).select_from(Order).where(Order.customer_id == customer_id)) or 0
@@ -229,13 +216,12 @@ def _drive_worker_until_terminal(
     worker_name: str,
     timeout: float = TASK_POLL_TIMEOUT,
 ) -> Operation:
-    worker = _new_worker(services, worker_name)
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         operation = _load_operation(services, operation_id)
         if operation.status in {"SUCCEEDED", "FAILED"}:
             return operation
-        worker.process_once()
+        run_next(operation.tool_name, worker_name)
         time.sleep(0.05)
     operation = _load_operation(services, operation_id)
     raise AssertionError(f"operation did not reach a terminal state; status={operation.status}, error={operation.error_json}")
@@ -325,7 +311,6 @@ def test_order_http_idempotency_and_parameter_consistency(order_services: OrderT
 @pytest.mark.integration
 def test_multiple_workers_atomically_claim_one_operation(order_case, tmp_path):
     services, _, operation_id, payload, _ = order_case
-    services.redis_client.delete(REDIS_QUEUE)
     start_path = tmp_path / "start-claim-race"
     workers = []
     results = []
@@ -407,22 +392,20 @@ def test_concurrent_http_replays_create_one_order(order_services: OrderTestServi
 @pytest.mark.integration
 def test_gateway_rejects_bad_credentials_stale_fences_changed_arguments_and_unknown_routes(order_case):
     services, _, operation_id, payload, _ = order_case
-    worker = _new_worker(services, "gateway-negative-tests", lease_seconds=30)
-    claim = worker.claim_operation(operation_id)
-    assert claim is not None
-    assert worker._mark_dispatched(claim)
-    assert worker._mark_running(claim)
+    claim = claim_tool("order.create", "gateway-negative-tests")
+    assert claim["operation_id"] == operation_id
+    callback(claim, "dispatched").raise_for_status()
 
     route = f"{GATEWAY_URL}/v1/tools/order.create/execute"
     gateway_token = os.getenv("TOOL_GATEWAY_SHARED_TOKEN", "local-gateway-token")
     request_body = {
-        "operation_id": claim.operation_id,
-        "attempt_id": claim.attempt_id,
-        "worker_id": claim.worker_id,
-        "operation_fencing_token": claim.operation_fencing_token,
-        "tenant_id": claim.tenant_id,
-        "idempotency_key": claim.idempotency_key,
-        "arguments": claim.arguments_json,
+        "operation_id": claim["operation_id"],
+        "attempt_id": claim["attempt_id"],
+        "worker_id": claim["worker_id"],
+        "operation_fencing_token": claim["operation_fencing_token"],
+        "tenant_id": claim["tenant_id"],
+        "idempotency_key": claim["idempotency_key"],
+        "arguments": claim["arguments"],
     }
 
     missing_token = httpx.post(route, json=request_body, timeout=10)
@@ -441,7 +424,7 @@ def test_gateway_rejects_bad_credentials_stale_fences_changed_arguments_and_unkn
     changed = httpx.post(route, headers=worker_headers, json=tampered_arguments, timeout=10)
     assert changed.status_code == 409
 
-    stale_fence = {**request_body, "operation_fencing_token": claim.operation_fencing_token + 1}
+    stale_fence = {**request_body, "operation_fencing_token": claim["operation_fencing_token"] + 1}
     stale = httpx.post(route, headers=worker_headers, json=stale_fence, timeout=10)
     assert stale.status_code == 409
 
@@ -466,14 +449,14 @@ def test_gateway_rejects_bad_credentials_stale_fences_changed_arguments_and_unkn
 def test_worker_killed_after_claim_is_safely_reclaimed(order_case, tmp_path):
     services, _, operation_id, payload, stable_identity = order_case
     marker = tmp_path / "claimed.marker"
-    process = _launch_crasher("claimed", operation_id, marker, lease_seconds=2)
+    process = _launch_crasher("claimed", operation_id, marker)
     try:
         old_attempt_id = _wait_for_marker(marker, process)
     finally:
         _kill(process)
 
     assert _order_count(services, payload["customer_id"]) == 0
-    _wait_until_lease_expires(services, operation_id)
+    expire_lease(services.runtime_factory, operation_id)
     counts = _run_recovery(services)
     operation = _load_operation(services, operation_id)
     assert counts["claimed"] == 1
@@ -494,14 +477,14 @@ def test_worker_killed_after_claim_is_safely_reclaimed(order_case, tmp_path):
 def test_worker_killed_after_dispatched_barrier_reconciles_then_retries_safely(order_case, tmp_path):
     services, _, operation_id, payload, stable_identity = order_case
     marker = tmp_path / "dispatched.marker"
-    process = _launch_crasher("dispatched", operation_id, marker, lease_seconds=2)
+    process = _launch_crasher("dispatched", operation_id, marker)
     try:
         attempt_id = _wait_for_marker(marker, process)
     finally:
         _kill(process)
 
     assert _order_count(services, payload["customer_id"]) == 0
-    _wait_until_lease_expires(services, operation_id)
+    expire_lease(services.runtime_factory, operation_id)
     counts = _run_recovery(services)
     operation = _load_operation(services, operation_id)
     assert counts["unknown"] == 1
@@ -538,20 +521,18 @@ def test_worker_killed_after_dispatched_barrier_reconciles_then_retries_safely(o
 )
 def test_unconfirmed_or_mismatched_order_response_stays_unknown(order_case, status_code, response_kind):
     services, _, operation_id, _, _ = order_case
-    worker = _new_worker(services, f"invalid-order-response-{response_kind}", lease_seconds=30)
-    claim = worker.claim_operation(operation_id)
-    assert claim is not None
-    assert worker._mark_dispatched(claim)
-    assert worker._mark_running(claim)
+    claim = claim_tool("order.create", f"invalid-order-response-{response_kind}")
+    assert claim["operation_id"] == operation_id
+    callback(claim, "dispatched").raise_for_status()
 
     if response_kind == "missing_order":
         payload = {}
     else:
-        arguments = claim.arguments_json
+        arguments = claim["arguments"]
         expected_total = sum(item["quantity"] * item["unit_price_minor"] for item in arguments["items"])
         payload = {
             "order_id": str(uuid4()),
-            "operation_id": claim.operation_id if response_kind == "valid_order" else str(uuid4()),
+            "operation_id": claim["operation_id"] if response_kind == "valid_order" else str(uuid4()),
             "customer_id": arguments["customer_id"],
             "currency": arguments["currency"],
             "total_minor": expected_total,
@@ -566,16 +547,16 @@ def test_unconfirmed_or_mismatched_order_response_stays_unknown(order_case, stat
             "created_at": "2026-12-11T00:00:00",
         }
 
-    result = worker._persist_result(claim, status_code, payload, None)
-    assert result == "UNKNOWN"
+    response = callback(claim, "result", state="SUCCEEDED", result={"status_code": status_code, "payload": payload})
+    assert response.json()["status"] == "UNKNOWN"
     with services.runtime_factory() as session:
         operation = session.get(Operation, operation_id)
-        attempt = session.get(Attempt, claim.attempt_id)
+        attempt = session.get(Attempt, claim["attempt_id"])
         assert operation.status == "UNKNOWN"
         assert operation.result_json is None
         assert operation.error_json is not None
         assert attempt.status == "UNKNOWN"
-    assert _order_count(services, claim.arguments_json["customer_id"]) == 0
+    assert _order_count(services, claim["arguments"]["customer_id"]) == 0
 
 
 @pytest.mark.order_integration
@@ -584,7 +565,7 @@ def test_unconfirmed_or_mismatched_order_response_stays_unknown(order_case, stat
 def test_worker_killed_after_remote_commit_reconciles_without_second_order(order_case, tmp_path):
     services, task_id, operation_id, payload, stable_identity = order_case
     marker = tmp_path / "remote-committed.marker"
-    process = _launch_crasher("after_remote_response", operation_id, marker, lease_seconds=2)
+    process = _launch_crasher("after_remote_response", operation_id, marker)
     try:
         attempt_id = _wait_for_marker(marker, process, timeout=45)
     finally:
@@ -594,7 +575,7 @@ def test_worker_killed_after_remote_commit_reconciles_without_second_order(order
     # immediately before the Runtime's MySQL result transaction.
     assert _order_count(services, payload["customer_id"]) == 1
     assert len(_idempotency_rows(services, stable_identity[1])) == 1
-    _wait_until_lease_expires(services, operation_id)
+    expire_lease(services.runtime_factory, operation_id)
     counts = _run_recovery(services)
     assert counts["unknown"] == 1
     assert _load_operation(services, operation_id).status == "UNKNOWN"
@@ -603,8 +584,8 @@ def test_worker_killed_after_remote_commit_reconciles_without_second_order(order
     # must load the UNKNOWN row, query the real order service and persist the
     # already-committed order without a second POST.
     restarted_runtime = subprocess.Popen(
-        [sys.executable, "-m", "app.worker"],
-        env=os.environ.copy(),
+        [sys.executable, "-m", "examples.builtin_worker"],
+        env={**os.environ, "RUNTIME_BASE_URL": API_URL},
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -623,7 +604,9 @@ def test_worker_killed_after_remote_commit_reconciles_without_second_order(order
 
     operation = _load_operation(services, operation_id)
     assert operation.status == "SUCCEEDED"
-    assert operation.attempt_count == 1
+    assert operation.attempt_count == 2
+    assert operation.dispatched_attempt_count == 1
+    assert operation.reconcile_attempt_count == 1
     assert operation.result_json["order_id"]
     assert _order_count(services, payload["customer_id"]) == 1
     _assert_stable_identity(services, operation_id, stable_identity)
@@ -644,29 +627,21 @@ def test_worker_killed_after_remote_commit_reconciles_without_second_order(order
 @pytest.mark.recovery
 def test_old_worker_fence_blocks_writes_after_lease_expiry(order_case):
     services, _, operation_id, payload, stable_identity = order_case
-    old_worker = _new_worker(services, "old-fenced-worker", lease_seconds=30)
-    old_claim = old_worker.claim_operation(operation_id)
-    assert old_claim is not None
-
-    with services.runtime_factory.begin() as session:
-        session.execute(
-            update(Operation)
-            .where(Operation.operation_id == operation_id)
-            .values(lease_until=func.timestampadd(text("SECOND"), -1, func.utc_timestamp()))
-        )
+    old_claim = claim_tool("order.create", "old")
+    assert old_claim["operation_id"] == operation_id
+    expire_lease(services.runtime_factory, operation_id)
     counts = _run_recovery(services)
     assert counts["claimed"] == 1
 
-    new_worker = _new_worker(services, "new-fenced-worker", lease_seconds=30)
-    new_claim = new_worker.claim_operation(operation_id)
+    new_claim = claim_tool("order.create", "new")
     assert new_claim is not None
-    assert new_claim.operation_fencing_token > old_claim.operation_fencing_token
-    assert old_worker._mark_dispatched(old_claim) is False
+    assert new_claim["operation_fencing_token"] > old_claim["operation_fencing_token"]
+    assert callback(old_claim, "dispatched").status_code == 409
 
-    assert new_worker._execute(new_claim) == "SUCCEEDED"
+    execute_claim(new_claim)
     completed_before = _load_operation(services, operation_id)
     stale_payload = {"order_id": "00000000-0000-0000-0000-000000000000"}
-    old_worker._persist_result(old_claim, 201, stale_payload, None)
+    assert callback(old_claim, "result", state="SUCCEEDED", result=stale_payload).status_code == 409
     completed_after = _load_operation(services, operation_id)
 
     assert completed_after.status == "SUCCEEDED"
@@ -680,28 +655,34 @@ def test_old_worker_fence_blocks_writes_after_lease_expiry(order_case):
 @pytest.mark.integration
 def test_redis_message_loss_and_duplicate_delivery_use_mysql_recovery(order_case):
     services, _, operation_id, payload, stable_identity = order_case
-    worker = _new_worker(services, "redis-loss-duplicate-worker", lease_seconds=30)
 
-    assert worker.publish_one() is True
+    # No subscriber is running when the Outbox publishes. A fresh SDK claim
+    # must still find the order in MySQL.
+    assert publish_one(services.runtime_factory, services.redis_client, "test-publisher", 15)
     with services.runtime_factory() as session:
         event = session.scalar(select(OutboxEvent).where(OutboxEvent.operation_id == operation_id))
-        assert event is not None and event.status == "PUBLISHED"
-
-    # Lose the Redis wakeup entirely: the worker must still discover the
-    # PENDING Operation from MySQL. This tests the scanner/query fallback.
-    services.redis_client.delete(REDIS_QUEUE)
-    worker.process_once()
+        assert event.status == "PUBLISHED"
+    assert run_next("order.create")
     assert _load_operation(services, operation_id).status == "SUCCEEDED"
 
-    # Duplicate delivery is also harmless. The operation claim is atomic and
-    # the completed state makes both duplicate notifications no-ops.
-    with services.runtime_factory() as session:
-        event = session.scalar(select(OutboxEvent).where(OutboxEvent.operation_id == operation_id))
-        assert event is not None
-        notification = json.dumps({"event_id": event.event_id, "operation_id": operation_id, "generation": event.generation})
-    services.redis_client.lpush(REDIS_QUEUE, notification, notification)
-    worker.process_once()
-    worker.process_once()
+    async def deliver_duplicates():
+        waiters = Waiters()
+        listener = asyncio.create_task(listen(waiters))
+        try:
+            async with asyncio.timeout(5):
+                while not services.redis_client.pubsub_numsub(CHANNEL)[0][1]:
+                    await asyncio.sleep(0.01)
+                for _ in range(2):
+                    event = waiters.subscribe({("order.create", "1")})
+                    services.redis_client.publish(CHANNEL, json.dumps({"tool": "order.create", "version": "1"}))
+                    await event.wait()
+                    assert await asyncio.to_thread(claim_tool, "order.create") is None
+                assert waiters.notifications == 2
+        finally:
+            listener.cancel()
+            await asyncio.gather(listener, return_exceptions=True)
+
+    asyncio.run(deliver_duplicates())
 
     assert _order_count(services, payload["customer_id"]) == 1
     assert len(_idempotency_rows(services, stable_identity[1])) == 1

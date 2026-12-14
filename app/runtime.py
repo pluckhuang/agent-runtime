@@ -4,9 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import uuid
-from dataclasses import dataclass
-from datetime import datetime
-from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.dialects.mysql import insert
@@ -17,23 +14,6 @@ from app.models import Operation, OutboxEvent, Task
 
 class IdempotencyConflict(ValueError):
     """An idempotency key was reused with different request content."""
-
-
-@dataclass(frozen=True)
-class OperationClaim:
-    operation_id: str
-    task_id: str
-    tenant_id: str
-    worker_id: str
-    attempt_id: str
-    attempt_no: int
-    operation_fencing_token: int
-    task_fencing_token: int
-    lease_until: datetime
-    tool_name: str
-    arguments_json: dict[str, Any]
-    idempotency_key: str
-    dispatch_generation: int
 
 
 def lock_call(

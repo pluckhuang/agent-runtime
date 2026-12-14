@@ -8,6 +8,7 @@ x-app-environment: &app_environment
   TOOL_GATEWAY_SHARED_TOKEN: ${TOOL_GATEWAY_SHARED_TOKEN:-local-gateway-token}
   LOG_LEVEL: ${LOG_LEVEL:-INFO}
   RUNTIME_WORKER_TOKEN: ${RUNTIME_WORKER_TOKEN:-local-worker-token}
+  RUNTIME_BUILTIN_TOKEN: ${RUNTIME_BUILTIN_TOKEN:-local-builtin-token}
   RUNTIME_QUERY_WINDOW_SECONDS: ${RUNTIME_QUERY_WINDOW_SECONDS:-86400}
 
 x-test-app-environment: &test_app_environment
@@ -66,16 +67,20 @@ services:
 
   worker-1: &runtime_worker
     build: .
-    command: ["python", "-m", "app.worker"]
-    environment: *app_environment
+    command: ["python", "-m", "examples.builtin_worker"]
+    environment:
+      RUNTIME_BASE_URL: http://api:8000
+      RUNTIME_LONG_POLL_SECONDS: ${RUNTIME_LONG_POLL_SECONDS:-15}
+      RUNTIME_BUILTIN_TOKEN: ${RUNTIME_BUILTIN_TOKEN:-local-builtin-token}
+      TOOL_GATEWAY_SHARED_TOKEN: ${TOOL_GATEWAY_SHARED_TOKEN:-local-gateway-token}
+      BUSINESS_BASE_URL: http://business:8001
+      TOOL_GATEWAY_BASE_URL: http://tool-gateway:8004
     depends_on:
       tool-gateway:
         condition: service_healthy
       api:
         condition: service_healthy
-      mysql:
-        condition: service_healthy
-      redis:
+      business:
         condition: service_healthy
     restart: unless-stopped
 
@@ -172,6 +177,7 @@ services:
     command: ["python", "-m", "examples.order_worker"]
     environment:
       RUNTIME_BASE_URL: http://api:8000
+      RUNTIME_LONG_POLL_SECONDS: ${RUNTIME_LONG_POLL_SECONDS:-15}
       RUNTIME_WORKER_ID: order-worker-1
       RUNTIME_WORKER_TOKEN: ${RUNTIME_WORKER_TOKEN:-local-worker-token}
       ORDER_SERVICE_BASE_URL: http://order-service:8005
@@ -182,6 +188,33 @@ services:
       api:
         condition: service_healthy
       order-service:
+        condition: service_healthy
+    restart: unless-stopped
+
+  mock-llm:
+    build: .
+    command: ["python", "-m", "uvicorn", "examples.mock_llm:app", "--host", "0.0.0.0", "--port", "8010"]
+    profiles: ["llm"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8010/openapi.json', timeout=2)"]
+      interval: 3s
+      retries: 15
+
+  llm-worker:
+    build: .
+    command: ["python", "-m", "examples.llm_worker"]
+    profiles: ["llm"]
+    environment:
+      RUNTIME_BASE_URL: http://api:8000
+      RUNTIME_LONG_POLL_SECONDS: ${RUNTIME_LONG_POLL_SECONDS:-15}
+      RUNTIME_WORKER_TOKEN: ${RUNTIME_WORKER_TOKEN:-local-worker-token}
+      LLM_BASE_URL: http://mock-llm:8010/v1/
+      LLM_LEDGER: /data/calls.sqlite
+    volumes: [llm_data:/data]
+    depends_on:
+      api:
+        condition: service_healthy
+      mock-llm:
         condition: service_healthy
     restart: unless-stopped
 
@@ -202,7 +235,9 @@ services:
   test-api:
     build: .
     command: ["python", "-m", "uvicorn", "app.api:app", "--host", "0.0.0.0", "--port", "8000"]
-    environment: *test_app_environment
+    environment:
+      <<: *test_app_environment
+      RUNTIME_BACKGROUND: "0"
     depends_on:
       mysql:
         condition: service_healthy
@@ -243,6 +278,7 @@ services:
 volumes:
   mysql_data:
   redis_data:
+  llm_data: {}
   order_mysql_data:
 
 networks:

@@ -6,7 +6,8 @@ import random
 import time
 from typing import Any
 
-from fastapi import APIRouter, Header, HTTPException
+from anyio import from_thread
+from fastapi import APIRouter, Header, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
@@ -96,6 +97,7 @@ class ToolCallRequest(BaseModel):
 @router.post("", status_code=202)
 def submit_tool_call(
     request: ToolCallRequest,
+    http: Request,
     idempotency_key: str = Header(alias="Idempotency-Key", min_length=1, max_length=255),
 ):
     if not idempotency_key.strip():
@@ -115,6 +117,11 @@ def submit_tool_call(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    # The transaction has committed. A missed hint is safe: the publisher
+    # independently checks the durable Outbox once per second.
+    ready = getattr(http.app.state, "outbox_ready", None)
+    if ready is not None and result["status"] == "PENDING":
+        from_thread.run_sync(ready.set)
     return result
 
 

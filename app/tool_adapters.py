@@ -31,8 +31,6 @@ class ToolHttpResponse:
 
 
 class ToolAdapter(Protocol):
-    safe_retry_on_absence: bool
-
     def execute(self, context: ToolCallContext) -> ToolHttpResponse: ...
 
     def reconcile(self, context: ToolCallContext) -> ToolHttpResponse: ...
@@ -67,8 +65,6 @@ class _HttpxAdapter:
 
 class BusinessHttpAdapter(_HttpxAdapter):
     """HTTP adapter for registered read-only tools."""
-
-    safe_retry_on_absence = False
 
     def __init__(self, base_url: str, *, timeout: float = 15.0) -> None:
         super().__init__(timeout=timeout)
@@ -110,10 +106,6 @@ class GatewayAdapter(_HttpxAdapter):
         super().__init__(timeout=timeout)
         self.base_url = base_url.rstrip("/")
         self.shared_token = shared_token
-
-    @property
-    def safe_retry_on_absence(self) -> bool:
-        return get_tool_definition("order.create").safe_retry_on_absence
 
     def execute(self, context: ToolCallContext) -> ToolHttpResponse:
         definition = get_tool_definition(context.tool_name)

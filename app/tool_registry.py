@@ -188,3 +188,18 @@ def manifest_allows_tool(manifest: dict[str, Any], tool_name: str) -> bool:
         manifest.get("execution_mode") == "external_tool"
         and manifest.get("tools") == [{"tool_id": tool_name, "version": definition.contract_version}]
     )
+
+
+def classify_response(tool_name, operation_id, arguments, status_code, payload, error) -> str:
+    """Classify an SDK execution using the pinned HTTP contract."""
+    if tool_name == "order.create":
+        if (error is None and status_code in (200, 201)
+                and order_create_result_matches(operation_id, arguments, payload)):
+            return "SUCCEEDED"
+        if status_code == 409:
+            return "UNKNOWN"
+    elif error is None and status_code is not None and 200 <= status_code < 300:
+        return "SUCCEEDED"
+    if status_code in {400, 401, 403, 404, 409, 422}:
+        return "FAILED"
+    return "UNKNOWN"

@@ -1,4 +1,4 @@
-"""Authenticated HTTP protocol for business-owned tool workers.
+"""HTTP protocol shared by gateway and business tool workers.
 
 Workers register immutable schemas, pull work, acknowledge the dispatch barrier,
 heartbeat their lease, then report a business result. Runtime stores all state;
@@ -7,6 +7,7 @@ worker code and business credentials stay in the business process.
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 import os
@@ -14,7 +15,7 @@ import re
 import uuid
 from typing import Any
 
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Header, HTTPException, Request
 from jsonschema import Draft202012Validator
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select, tuple_
@@ -24,11 +25,11 @@ from sqlalchemy.orm import Session
 from app import remote_workers
 from app.db import SessionLocal
 from app.models import RuntimeToolContract
-from app.recovery import recover_expired_work
 from app.remote_workers import WorkerIdentity, WorkerResult
+from app.scheduling import Waiters
 from app.tool_registry import TOOL_REGISTRY
 
-router = APIRouter(prefix="/v1/workers", tags=["business tool workers"])
+router = APIRouter(prefix="/v1/workers", tags=["tool workers"])
 
 NAME_PATTERN = re.compile(r"^[a-zA-Z][a-zA-Z0-9_.-]{0,127}$")
 VERSION_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.+-]{0,63}$")
@@ -39,14 +40,16 @@ def _canonical(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
-def _require_worker_token(authorization: str | None = Header(default=None)) -> None:
-    expected = os.getenv("RUNTIME_WORKER_TOKEN", "")
-    if not expected:
-        return
-    supplied = authorization or ""
-    prefix = "Bearer "
-    if not supplied.startswith(prefix) or not hmac.compare_digest(supplied[len(prefix) :], expected):
+def _authorize(worker_id: str, authorization: str | None) -> bool:
+    # A separate role owns the static gateway contracts. Scope every callback,
+    # including heartbeat/result, to the same worker id namespace as the claim.
+    builtin = worker_id.startswith("builtin:")
+    expected = os.getenv("RUNTIME_BUILTIN_TOKEN" if builtin else "RUNTIME_WORKER_TOKEN", "")
+    if builtin and not expected:
+        raise HTTPException(status_code=403, detail="Built-in worker disabled")
+    if expected and not hmac.compare_digest((authorization or "").encode(), f"Bearer {expected}".encode()):
         raise HTTPException(status_code=401, detail="Unauthorized worker")
+    return builtin
 
 
 class ToolContractInput(BaseModel):
@@ -76,6 +79,7 @@ class ClaimWorkerRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     worker_id: str = Field(min_length=1, max_length=255)
+    wait_seconds: int = Field(default=0, ge=0, le=30)
     tools: list[WorkerCapability] = Field(default_factory=list, max_length=100)
 
 
@@ -109,8 +113,9 @@ def _check_schema(schema: dict[str, Any] | None) -> dict[str, Any] | None:
     return schema
 
 
-@router.post("/register", dependencies=[Depends(_require_worker_token)])
-def register_worker(request: RegisterWorkerRequest):
+@router.post("/register")
+def register_worker(request: RegisterWorkerRequest, authorization: str | None = Header(None)):
+    builtin = _authorize(request.worker_id, authorization)
     clean_tools = []
     seen: set[tuple[str, str]] = set()
     for item in request.tools:
@@ -120,6 +125,15 @@ def register_worker(request: RegisterWorkerRequest):
         if key in seen:
             raise HTTPException(status_code=422, detail="Duplicate tool version in registration")
         seen.add(key)
+        if builtin:
+            definition = TOOL_REGISTRY.get(item.name)
+            if (
+                definition is None
+                or item.version != definition.contract_version
+                or item.input_schema != definition.input_model.model_json_schema()
+            ):
+                raise HTTPException(status_code=409, detail="Unexpected built-in tool contract")
+            continue
         if item.name in TOOL_REGISTRY:
             raise HTTPException(
                 status_code=409, detail=f"Tool name {item.name} is reserved by the Runtime built-in registry"
@@ -128,6 +142,11 @@ def register_worker(request: RegisterWorkerRequest):
         output_schema = _check_schema(item.output_schema)
         clean_tools.append((item.name, item.version, input_schema, output_schema))
 
+    if builtin:
+        return {
+            "worker_id": request.worker_id,
+            "registered": [{"name": name, "version": version} for name, version in sorted(seen)],
+        }
     registered = []
     with SessionLocal.begin() as session:
         for name, version, input_schema, output_schema in clean_tools:
@@ -175,20 +194,97 @@ def _claim_one(session: Session, worker_id: str, capabilities: set[tuple[str, st
     return remote_workers.claim_one(session, worker_id, capabilities, limit=CLAIM_CANDIDATE_LIMIT)
 
 
-@router.post("/claim", dependencies=[Depends(_require_worker_token)])
-def claim_work(request: ClaimWorkerRequest):
+def _try_claim(worker_id: str, requested: set[tuple[str, str]], builtin: bool) -> dict[str, Any] | None:
+    # No transaction or database connection survives an async wait.
+    with SessionLocal.begin() as session:
+        capabilities = requested if builtin else _candidate_tools(session, requested)
+        return _claim_one(session, worker_id, capabilities)
+
+
+@router.post("/claim")
+async def claim_work(request: ClaimWorkerRequest, http: Request, authorization: str | None = Header(None)):
+    builtin = _authorize(request.worker_id, authorization)
     requested = {(item.name, item.version) for item in request.tools}
     if not requested:
         raise HTTPException(status_code=422, detail="Worker must list the tool versions it can execute")
-    with SessionLocal.begin() as session:
-        recover_expired_work(session)
-        capabilities = _candidate_tools(session, requested)
-        work = _claim_one(session, request.worker_id, capabilities)
+    for name, version in requested:
+        definition = TOOL_REGISTRY.get(name)
+        if builtin != bool(definition) or (builtin and version != definition.contract_version):
+            raise HTTPException(status_code=403, detail="Worker cannot claim this tool")
+
+    waiters: Waiters = http.app.state.waiters
+    waiters.requests += 1
+    work = await _wait_for_work(request, http, waiters, requested, builtin)
+    if work is None:
+        waiters.empty += 1
+    else:
+        waiters.claims[work["phase"]] += 1
     return {"work": work}
 
 
-@router.post("/dispatched", dependencies=[Depends(_require_worker_token)])
-def mark_dispatched(identity: WorkerIdentity):
+async def _probe(
+    worker_id: str,
+    requested: set[tuple[str, str]],
+    builtin: bool,
+    waiters: Waiters,
+) -> dict[str, Any] | None:
+    """Share only a simultaneous miss. A lease is never transferred to a follower."""
+    key = frozenset(requested)
+    active = waiters.probes.get(key)
+    if active is not None:
+        if await asyncio.shield(active):
+            waiters.shared_empty += 1
+            return None
+        # There may be a backlog. Allow parallel claims under independent row locks.
+        return await asyncio.to_thread(_try_claim, worker_id, requested, builtin)
+
+    active = waiters.probes[key] = asyncio.get_running_loop().create_future()
+    empty = False
+    try:
+        work = await asyncio.to_thread(_try_claim, worker_id, requested, builtin)
+        empty = work is None
+        return work
+    finally:
+        waiters.probes.pop(key)
+        active.set_result(empty)
+
+
+async def _wait_for_work(
+    request: ClaimWorkerRequest,
+    http: Request,
+    waiters: Waiters,
+    requested: set[tuple[str, str]],
+    builtin: bool,
+) -> dict[str, Any] | None:
+    if request.wait_seconds == 0:
+        return await asyncio.to_thread(_try_claim, request.worker_id, requested, builtin)
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + request.wait_seconds
+    event = waiters.subscribe(requested)
+    try:
+        while True:
+            event.clear()
+            if await http.is_disconnected():
+                return None
+            work = await _probe(request.worker_id, requested, builtin, waiters)
+            if work or loop.time() >= deadline:
+                return work
+            # Check for closed sockets without polling MySQL. A stale hint
+            # only causes another claim attempt within the original deadline.
+            while not event.is_set() and loop.time() < deadline:
+                try:
+                    await asyncio.wait_for(event.wait(), min(1, deadline - loop.time()))
+                except TimeoutError:
+                    if await http.is_disconnected():
+                        return None
+    finally:
+        waiters.pending.pop(event, None)
+
+
+@router.post("/dispatched")
+def mark_dispatched(identity: WorkerIdentity, authorization: str | None = Header(None)):
+    _authorize(identity.worker_id, authorization)
     with SessionLocal.begin() as session:
         allowed = remote_workers.mark_dispatched(session, identity)
     if not allowed:
@@ -196,8 +292,9 @@ def mark_dispatched(identity: WorkerIdentity):
     return {"ok": True}
 
 
-@router.post("/heartbeat", dependencies=[Depends(_require_worker_token)])
-def heartbeat(identity: WorkerIdentity):
+@router.post("/heartbeat")
+def heartbeat(identity: WorkerIdentity, authorization: str | None = Header(None)):
+    _authorize(identity.worker_id, authorization)
     with SessionLocal.begin() as session:
         renewed = remote_workers.renew(session, identity)
     if not renewed:
@@ -205,8 +302,9 @@ def heartbeat(identity: WorkerIdentity):
     return {"ok": True}
 
 
-@router.post("/result", dependencies=[Depends(_require_worker_token)])
-def complete_work(result: WorkerResult):
+@router.post("/result")
+def complete_work(result: WorkerResult, authorization: str | None = Header(None)):
+    _authorize(result.worker_id, authorization)
     try:
         with SessionLocal.begin() as session:
             status = remote_workers.complete_work(session, result)
