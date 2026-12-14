@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "production-agent-runtime"
 dynamic = ["version"]
 readme = "README.md"
-description = "Durable AI tool calls with MySQL leases, Redis notifications and HTTP workers"
+description = "Recover interrupted AI tool calls with stable request keys, worker leases and result reconciliation"
 requires-python = ">=3.12"
 dependencies = [
   "fastapi>=0.115,<1",

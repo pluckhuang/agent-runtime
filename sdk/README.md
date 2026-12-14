@@ -2,11 +2,11 @@
 
 一个包提供两个入口。Agent 用 `AsyncRuntimeClient` 提交和查询。业务进程用 `ToolWorker` 领取任务、执行函数并回报结果。两者都使用 Runtime 的 `/v2` HTTP 接口。
 
-在仓库根目录用 Python 3.12 或以上版本执行 `python -m pip install ./sdk`。先按[项目首页](../README.md)启动本地服务。以下两个程序分别在独立终端运行。
+在仓库根目录用 Python 3.12 或以上版本执行 `python -m pip install ./sdk`。先按[项目首页](../README.md)启动本地服务。以下两个程序分别在独立终端运行。若改过端口，请在两个终端都设置 `RUNTIME_BASE_URL`。
 
 ## 1. 注册一个只读工具
 
-保存为 `worker_demo.py`，执行 `python worker_demo.py`。示例使用 Compose 的本机默认值。如果修改过端口或令牌，请在当前终端设置 `RUNTIME_BASE_URL` 和 `RUNTIME_WORKER_TOKEN`。
+保存为 `worker_demo.py`，执行 `python worker_demo.py`。示例使用 Compose 的本机默认值。如果修改过 Worker 令牌，请在当前终端设置 `RUNTIME_WORKER_TOKEN`。
 
 ~~~python
 import asyncio
@@ -60,8 +60,8 @@ async def main():
         call = await client.submit(
             tool="text.length",
             version="1",
-            call_key="article-42:length:v1",
-            arguments={"text": "订单已受理"},
+            call_key="article-42:revision-3:length",
+            arguments={"text": "春天的早晨"},
         )
         operation_id = call["operation_id"]
         print(operation_id)
@@ -71,18 +71,40 @@ async def main():
 asyncio.run(main())
 ~~~
 
-预期得到 5。再次运行会返回相同的调用编号。实际应用要在首次提交前保存调用键和参数。提交响应丢失时，原样重放 `submit`。拿到编号后可以使用 `get` 查看一次状态，或用 `wait` 等待结果。`call` 合并了提交和等待两步。
+连续运行两次，预期看到相同的 `operation_id` 和 `{'characters': 5}`。调用键中的 `article-42` 指文章，`revision-3` 指内容修订，`length` 指计算步骤。要观察冲突，可以只更改输入文本，再次运行会收到 HTTP 409。
+
+## 3. 同一次调用怎么恢复
+
+首次提交前，保存调用键、工具名、工具版本和参数。一次业务操作只生成一个调用键，网络重试和进程重启都复用它。新操作需要新键，即使输入碰巧相同。
+
+- 提交响应丢失时，原样重放 `submit` 取回调用编号。每次重试都生成新键，会让 Runtime 创建多条记录。
+- 已有调用编号时，用 `get` 查一次，或用 `wait` 等待。等待超时不会取消工具执行。`call` 将提交和等待合在一起，`timeout` 限制等待结果的时间。
+- Agent 查询 Runtime 只能看到已保存的进度。查证外部请求由 Worker 的 `query` 函数负责。
 
 | 调用方收到 | 处理方式 |
 | --- | --- |
 | `RuntimeWaitTimeout` | 只结束本次等待，用异常中的 `operation_id` 继续查询 |
-| `ToolCallFailed` | 检查业务拒绝原因和参数 |
-| `ToolCallUnresolved` | 自动查询已停止，用原业务单号和调用编号核对下游记录 |
+| `ToolCallFailed` | 检查已确认的失败原因和参数 |
+| `ToolCallUnresolved` | 自动查询已停止，用调用编号和业务回执核对下游结果 |
 | HTTP 409 | 检查同一调用键是否绑定了不同的参数、工具或版本 |
 
-## 3. 换成真实业务
+## 4. 为有外部副作用的工具实现查询
 
-- 用 `ToolContext` 接收 `operation_id`、`attempt_id` 和 `idempotency_key`。同一次操作可以有多个尝试。下游去重应使用稳定键。
-- `ToolResult.succeeded` 和 `failed` 表示已确认的结果。下游已受理时返回 `pending`，结果不明确时返回 `unknown`。`@函数名.query` 通过原参数和可选的 `query_context` 查证。即使第一次回报完全丢失，也要能从原参数找到业务记录。
-- SDK 负责发送前确认、心跳和回报。默认心跳间隔 5 秒。耗时的同步 I/O 要移出事件循环，避免阻塞续租。示例见[默认工具](../examples/builtin_worker.py)、[异步订单](../examples/order_worker.py)和[文案回执](../examples/llm_worker.py)。
-- `long_poll_seconds` 支持整数 1 到 30，默认 15 秒。SDK 将等待时间加到领取请求的超时时间上。反向代理的读取超时也需要覆盖等待时间。
+`text.length` 的查询函数可以重算，因为它只读取输入。对于会创建资源或产生费用的工具，把执行和查证分开。
+
+| 业务函数掌握的证据 | 返回值 | Runtime 后续动作 |
+| --- | --- | --- |
+| 已取得有效结果 | `ToolResult.succeeded(result)` | 保存结果并结束 |
+| 已确认失败 | `ToolResult.failed(error)` | 保存错误并结束 |
+| 下游已经受理 | `ToolResult.pending(query_context)` | 转入 `AWAITING_RESULT`，到期后查询 |
+| 请求超时或回执不足 | `ToolResult.unknown(error, query_context)` | 保留 `UNKNOWN`，在允许的窗口内查证 |
+
+- 在函数参数中声明 `context: ToolContext`。用稳定的 `context.operation_id` 关联回执。下游支持幂等时，传递 `context.idempotency_key`。`context.attempt_id` 每次领取都会变化，仅用于追踪本次尝试。
+- 用 `@函数名.query` 注册查询函数。它可以读取原始参数和 `query_context`。Worker 在回报前退出时，`query_context` 可能为空，因此要在发送前就确定查证标识。示例见[异步订单](../examples/order_worker.py)和[模型回执](../examples/llm_worker.py)。
+- 注册查询函数后，执行与查询都要显式返回 `ToolResult`。没有查询函数时，SDK 在查询阶段返回 `UNKNOWN`。没有证据时，不要在查询函数里再次发起写操作或付费请求。
+
+## 5. 运行参数
+
+SDK 负责发送前确认、心跳和回报。默认每 5 秒续租，Runtime 默认租约为 30 秒。耗时的同步 I/O 应移出事件循环，避免阻塞续租。
+
+`long_poll_seconds` 支持整数 1 到 30，默认 15 秒。默认 HTTP 超时为 10 秒，领取请求额外增加长轮询等待时间。使用反向代理时，读取超时也要覆盖等待时间。
