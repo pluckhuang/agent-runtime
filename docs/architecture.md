@@ -89,6 +89,89 @@ stateDiagram-v2
 
 业务工具的[自动查询窗口](../app/query_window.py)从创建调用时开始计算，默认 24 小时，包含排队和执行时间。期限到达仍未确认时，系统将调用置为 `UNKNOWN`，同时标记 `automatic_query_stopped`。停止查询后应使用原调用编号、业务标识或账单记录人工核实。重试不会重置期限。
 
+### 调用状态转换表
+
+一次业务请求对应一条调用记录（Operation）。每次领取工作，Runtime 都会创建一次尝试（Attempt）。[领取与回报逻辑](../app/remote_workers.py)根据调用状态决定这次要执行工具还是查询结果。
+
+| 当前 Operation | 触发条件 | 新 Operation |
+| --- | --- | --- |
+| 尚无记录 | 首次提交有效请求 | `PENDING` |
+| `PENDING` | Worker 领取执行任务 | `CLAIMED` |
+| `CLAIMED` | Runtime 批准发送 | `DISPATCHED` |
+| `CLAIMED` | 获准发送前租约过期 | `PENDING` |
+| `DISPATCHED` 或 `RECONCILING` | Worker 回报 `SUCCEEDED` | `SUCCEEDED` |
+| `DISPATCHED` 或 `RECONCILING` | Worker 回报 `FAILED` | `FAILED` |
+| `DISPATCHED` 或 `RECONCILING` | 下游已受理或仍在处理，Worker 回报 `PENDING` | `AWAITING_RESULT` |
+| `DISPATCHED` 或 `RECONCILING` | Worker 回报 `UNKNOWN`，或租约过期 | `UNKNOWN` |
+| `AWAITING_RESULT` 或 `UNKNOWN` | 自动查询仍开放，已到查证时间，Worker 领取查询任务 | `RECONCILING` |
+| `RECONCILING` | Runtime 批准本次查询 | `RECONCILING`（不变） |
+| `RECONCILING` | `CONFIRMED_ABSENT` 通过[安全重试校验](#有条件地重新执行)，还有重试额度 | `PENDING` |
+| `RECONCILING` | 再次确认无记录，重试额度已用完 | `UNKNOWN`，停止自动查询 |
+| 尚未成功或失败 | Runtime 检测到自动查询窗口已到期 | `UNKNOWN`，停止自动查询 |
+
+### 调用与尝试状态对照表
+
+以[异步订单](../examples/order_worker.py)为例，第一次领取负责下单，第二次领取负责查单。两次使用同一个 `operation_id`。表中的 A1、A2 代表两个不同的 `attempt_id`。
+
+| Runtime 处理完的请求 | Operation 状态 | Attempt | 阶段 | Attempt 状态 |
+| --- | --- | --- | --- | --- |
+| Agent 提交订单 | `PENDING` | — | — | — |
+| 第一次 `/claim` | `CLAIMED` | A1 | `execute` | `CLAIMED` |
+| 第一次 `/dispatched` | `DISPATCHED` | A1 | `execute` | `DISPATCHED` |
+| `/result` 回报已受理 | `AWAITING_RESULT` | A1 | `execute` | `PENDING`（已结束） |
+| 第二次 `/claim` | `RECONCILING` | A2 | `query` | `CLAIMED` |
+| 第二次 `/dispatched` | `RECONCILING` | A2 | `query` | `DISPATCHED` |
+| `/result` 回报已创建 | `SUCCEEDED` | A2 | `query` | `SUCCEEDED` |
+
+A1 的 `PENDING` 是订单服务仍在处理的回报，A1 已有结束时间。只有 **Operation** 回到 `PENDING`，才会再次分配执行任务。第二次 `/dispatched` 只批准查单，不增加 `dispatched_attempt_count`。可用[调用计数](operations.md#如何判断工具有没有重复执行)核对。
+
+### Worker 崩溃恢复表
+
+Worker 停止续租后，[后台扫描](../app/recovery.py)锁定记录并复核租约。下表假设自动查询窗口仍开放。
+
+| 租约过期时的 Operation | 原 Attempt 如何结束 | 恢复后的 Operation | 下次领取及原因 |
+| --- | --- | --- | --- |
+| `CLAIMED` | `ABANDONED` | `PENDING` | `execute`。Worker 尚未获准发送，可以重新分配 |
+| `DISPATCHED` | `UNKNOWN` | `UNKNOWN` | `query`。下游可能已受理，先用原业务标识查证 |
+| `RECONCILING` | `UNKNOWN` | `UNKNOWN` | `query`。上次查证中断，继续查原调用 |
+
+即使 Worker 没收到 `/dispatched` 的响应，只要 Runtime 已提交发送许可，就按第二行恢复。Runtime 无法据此判断请求是否到达下游。可对照[发送确认丢失测试](../tests/test_tool_retries.py)和[订单受理后终止 Worker 的测试](../tests/test_async_worker_protocol.py)。
+
+### 异步订单 HTTP 时序图
+
+图中展示工具注册后，一次下单、一次查单就成功的路径。为便于阅读，省略空轮询和心跳。两次领取可以由不同的 Worker 完成。
+
+~~~mermaid
+sequenceDiagram
+    participant A as Agent
+    participant R as Runtime
+    participant W as SDK Worker
+    participant O as 订单服务
+    A->>R: POST /v2/tool-calls
+    R-->>A: 202 返回 operation_id
+    W->>R: POST /v2/workers/claim
+    R-->>W: A1 执行任务 phase=execute
+    W->>R: POST /v2/workers/dispatched
+    R-->>W: ok=true
+    W->>O: POST /async/orders
+    O-->>W: 已受理，返回业务单号
+    W->>R: POST /v2/workers/result PENDING
+    R-->>W: AWAITING_RESULT
+    Note over R: 释放租约，记录最早查单时间
+    W->>R: POST /v2/workers/claim
+    R-->>W: 到期后分配 A2 查询任务 phase=query
+    W->>R: POST /v2/workers/dispatched
+    R-->>W: ok=true
+    W->>O: GET /async/orders/by-number
+    O-->>W: CREATED
+    W->>R: POST /v2/workers/result SUCCEEDED
+    R-->>W: SUCCEEDED
+    A->>R: GET /v2/tool-calls/{operation_id}
+    R-->>A: SUCCEEDED 和订单结果
+~~~
+
+订单示例设置 `next_poll_seconds=1`，给订单服务留出处理时间，避免连续查单。Worker 回报后就能领取其他任务。Runtime 最早在 1 秒后分配这笔查询，实际时间取决于调度和 Worker 是否空闲。如果订单仍在处理，Worker 再次回报 `PENDING`，下一轮只查单。若查单返回普通 404，Worker 回报 `UNKNOWN`，在期限内继续查证。
+
 ## 怎样区分调用、尝试和下游幂等键
 
 | 标识 | 生命周期与用途 |

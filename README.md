@@ -46,6 +46,8 @@ curl -fsS "$api/v2/tool-calls/OPERATION_ID"
 | `SUCCEEDED` | 读取 `result` |
 | `FAILED` | 查看 `error`，处理已确认的失败 |
 
+查看[调用状态转换表](docs/architecture.md#调用状态转换表)、[异步订单 HTTP 时序图](docs/architecture.md#异步订单-http-时序图)和 [Worker 崩溃恢复表](docs/architecture.md#worker-崩溃恢复表)。
+
 ## 不同工具如何恢复
 
 | 示例 | 结果不明时怎么处理 | 试跑方式 |

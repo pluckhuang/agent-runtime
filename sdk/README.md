@@ -99,6 +99,8 @@ asyncio.run(main())
 | 下游已经受理 | `ToolResult.pending(query_context)` | 转入 `AWAITING_RESULT`，到期后查询 |
 | 请求超时或回执不足 | `ToolResult.unknown(error, query_context)` | 保留 `UNKNOWN`，在允许的窗口内查证 |
 
+每次领取都会创建新的尝试。SDK 在执行和查询前都会调用 `/dispatched` 确认本次许可。查询时只调用查询函数，整笔调用保持 `RECONCILING`。参见[调用与尝试状态对照表](../docs/architecture.md#调用与尝试状态对照表)和[订单时序图](../docs/architecture.md#异步订单-http-时序图)。
+
 - 在函数参数中声明 `context: ToolContext`。用稳定的 `context.operation_id` 关联回执。下游支持幂等时，传递 `context.idempotency_key`。`context.attempt_id` 每次领取都会变化，仅用于追踪本次尝试。
 - 用 `@函数名.query` 注册查询函数。它可以读取原始参数和 `query_context`。Worker 在回报前退出时，`query_context` 可能为空，因此要在发送前就确定查证标识。示例见[异步订单](../examples/order_worker.py)和[模型回执](../examples/llm_worker.py)。
 - 注册查询函数后，执行与查询都要显式返回 `ToolResult`。没有查询函数时，SDK 在查询阶段返回 `UNKNOWN`。没有证据时，不要在查询函数里再次发起写操作或付费请求。

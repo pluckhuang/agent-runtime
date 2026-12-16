@@ -50,6 +50,8 @@ curl -fsS "$api/metrics"
 | `safe_retry_count`、`max_safe_retries` | 已安排的额外执行次数和重试上限。未获准发送就过期的重新领取不会重复计数 |
 | `automatic_query_stopped` | 为真表示已停止自动查询。查看 `error.class`，区分查询到期和安全重试额度用尽 |
 
+例如，[一次下单、一次查单](architecture.md#调用与尝试状态对照表)对应 `attempt_count=2`、`dispatched_attempt_count=1`、`reconcile_attempt_count=1`。若 Worker 中途退出，可对照 [Worker 崩溃恢复表](architecture.md#worker-崩溃恢复表)判断下一次领取会执行还是查证。
+
 **最终要核对下游记录。** 例如，确认是否重复计费要查模型请求、回执或供应商账单。确认是否重复下单要同时看创建请求次数和实际订单数。两次请求可能被下游合并为同一笔订单。
 
 ## 文案生成与费用演示
